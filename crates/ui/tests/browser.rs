@@ -43,6 +43,15 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
+/// A Trash for tests: the files leave the library, and no real Trash is touched.
+fn fake_preset_trash(paths: &[PathBuf]) -> Result<(), String> {
+    for path in paths {
+        let gone = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+        gone.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn wav(path: &Path, seconds: f32) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -111,8 +120,7 @@ fn window_at_size(settings: &Path, folder: &Path, size: (f32, f32), adding: bool
     harness
 }
 
-/// A plug-in catalog as a scan leaves one, in the settings' plug-in library: two effects of
-/// one vendor and an instrument of another.
+/// One vendor has a reverb and two builds of a delay. Another has an instrument.
 fn catalog(settings: &Path) {
     let text = serde_json::json!({
         "version": 2,
@@ -120,7 +128,9 @@ fn catalog(settings: &Path) {
             { "path": "/VST3/Alpha Verb.vst3", "modified": 1_760_000_000, "size": 10, "plugins": [
                 { "id": "ABCDEF019182FAEB49746D78426E6477", "name": "Alpha Verb", "vendor": "Alpha", "version": "1.0", "features": ["Fx", "Reverb"], "replaces": [] }] },
             { "path": "/VST3/Alpha Delay.vst3", "modified": 1_760_100_000, "size": 10, "plugins": [
-                { "id": "ABCDEF019182FAEB49746D78426E6476", "name": "Alpha Delay", "vendor": "Alpha", "version": "1.0", "features": ["Fx", "Delay"], "replaces": [] }] },
+                { "id": "ABCDEF019182FAEB49746D78426E6476", "name": "Alpha Delay", "vendor": "Alpha", "version": "1.0", "features": ["Fx", "Delay", "Mono"], "replaces": [] }] },
+            { "path": "/VST3/Alpha Delay S.vst3", "modified": 1_760_100_000, "size": 10, "plugins": [
+                { "id": "ABCDEF019182FAEB49746D78426E6475", "name": "Alpha Delay", "vendor": "Alpha", "version": "1.0", "features": ["Fx", "Delay", "Stereo"], "replaces": [] }] },
             { "path": "/CLAP/Zeta Synth.clap", "modified": 1_760_200_000, "size": 10, "plugins": [
                 { "id": "ABCDEF019182FAEB49746D78426E6478", "name": "Zeta Synth", "vendor": "Zeta", "version": "2.0", "features": ["instrument", "synthesizer"], "replaces": [] }] },
         ],
@@ -976,6 +986,43 @@ fn a_device_opens_on_its_presets_and_each_row_adds_what_it_names() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A drum kit's saved preset lists under Drum Kit in the browser, as a device's does
+/// (`device.savePreset`, docs/spec/drum-kit.md › Presets).
+#[test]
+fn a_drum_kit_preset_lists_under_the_drum_kit() {
+    let (settings, folder) = (temp("kit-preset-settings"), temp("kit-preset"));
+    pack(&folder);
+    let mut app = App::new();
+    let mut library = Library::new(Some(settings.clone()));
+    library.add_folder(&folder).unwrap();
+    app.set_file_library(library);
+    let library_base = temp("kit-preset-library");
+    let mut session = Session::new(demo_project());
+    session.set_library_base(library_base.clone());
+    let track = session.project().tracks.iter().find(|t| t.name == "Drums").unwrap().id;
+    session.execute("device.addDrumKit", &json!({ "track": track.0, "position": 0 })).unwrap();
+    session.execute("device.savePreset", &json!({ "track": track.0, "device": 0, "name": "My Kit" })).unwrap();
+    app.set_library_base(library_base.clone());
+    app.set_session(session, &[]);
+    let mut harness = Harness::builder()
+        .allow_missing_glyphs()
+        .with_size(SIZE)
+        .with_step_dt(0.05)
+        .with_max_steps(20)
+        .build_ui_state(|ui, app: &mut App| app.ui(ui), app);
+    theme::install(&harness.ctx);
+    harness.run();
+    harness.get_by_label(&row("Instruments")).click();
+    harness.run();
+    let chevron = chevron_of(&harness, &row("Drum Kit"));
+    click_at(&mut harness, chevron);
+    harness.run();
+    assert!(harness.query_by_label(&row("My Kit")).is_some(), "the kit's own preset is listed");
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&library_base);
+}
+
 /// The library's own presets (`device.savePreset` wrote them) list beside the stock ones under
 /// their device, and a row of theirs adds its preset file onto a track (`docs/decisions/
 /// 0036-library-and-shipped-content.md` › 5).
@@ -1030,6 +1077,68 @@ fn the_librarys_presets_list_beside_the_stock_ones() {
     // A user preset's row plans a plain device add with no samples, so it runs in the drop's
     // own frame: the value is there the moment the drag ends, with no deadline to race.
     assert!(value_on_bass(harness.state(), "volume") == Some(-3.0), "the user preset's row brings its values");
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&library_base);
+}
+
+/// A user preset's right-click menu offers Delete, asking first and naming the preset; stock
+/// presets offer none. The first click only arms it, leaving the menu cancels it, and the
+/// second click moves the file to the Trash and takes its row out of the browser (#1870).
+#[test]
+fn a_user_presets_row_deletes_it_asking_first_and_stock_presets_have_no_delete() {
+    let (settings, folder) = (temp("delete-preset-settings"), temp("delete-preset"));
+    pack(&folder);
+    let mut harness = window(&settings, &folder);
+    let library_base = temp("delete-preset-library");
+    let folder_path = library_base.join("Presets/fm-synth");
+    std::fs::create_dir_all(&folder_path).unwrap();
+    let preset = folder_path.join("Home Squeeze.fm-synth.preset.suhina");
+    std::fs::write(
+        &preset,
+        r#"{ "format": "suhina-preset", "version": 1, "device": "fm-synth", "role": "instrument", "name": "Home Squeeze", "params": { "volume": -3.0 } }"#,
+    )
+    .unwrap();
+    harness.state_mut().set_library_base(library_base.clone());
+    harness.state_mut().projects_mut().test_set_preset_trash(fake_preset_trash);
+    harness.run();
+    harness.get_by_label(&row("Stock presets")).click();
+    harness.run();
+    harness.get_by_label(&row("FM Synth")).click();
+    harness.run();
+    assert!(harness.query_by_label(&row("Warm FM Bass")).is_some());
+    assert!(harness.query_by_label(&row("Home Squeeze")).is_some());
+
+    // The stock preset's menu has no Delete.
+    harness.get_by_label(&row("Warm FM Bass")).click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Delete").is_none(), "stock presets have no Delete");
+    // The user preset's menu offers it; the first click arms it and names the preset.
+    harness.get_by_label(&row("Home Squeeze")).click_secondary();
+    harness.run();
+    assert!(harness.query_by_label("Delete").is_some());
+    harness.get_by_label("Delete").click();
+    harness.run();
+    assert!(harness.query_by_label_contains("Delete Home Squeeze?").is_some(), "the menu asks first");
+    assert!(preset.exists(), "the first click deletes nothing");
+    // Leaving the menu cancels the asking.
+    click_at(&mut harness, Pos2::new(SIZE.0 - 20.0, SIZE.1 - 10.0));
+    harness.run();
+    harness.get_by_label(&row("Home Squeeze")).click_secondary();
+    harness.run();
+    assert!(harness.query_by_label_contains("Delete Home Squeeze?").is_none(), "leaving the menu cancelled");
+    harness.get_by_label("Delete").click();
+    harness.run();
+    harness.get_by_label_contains("Delete Home Squeeze?").click();
+    harness.run();
+    assert!(!preset.exists(), "the second click deletes the file");
+    assert!(harness.query_by_label(&row("Home Squeeze")).is_none(), "the row leaves the browser");
+    assert!(harness.query_by_label(&row("Warm FM Bass")).is_some(), "the stock preset stays");
+    assert!(
+        matches!(harness.state().status(), Status::Done(text) if text.contains("Home Squeeze")),
+        "{:?}",
+        harness.state().status()
+    );
     let _ = std::fs::remove_dir_all(&settings);
     let _ = std::fs::remove_dir_all(&folder);
     let _ = std::fs::remove_dir_all(&library_base);
@@ -1118,6 +1227,58 @@ fn midi_effects_have_their_own_heading_and_go_before_the_instrument() {
         "the instrument goes after the MIDI effect: {:?}",
         bass_devices(harness.state())
     );
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[cfg(windows)]
+#[test]
+fn f4_hands_a_browser_sample_to_windows_once_and_rejection_leaves_the_lane_unchanged() {
+    let (settings, folder) = (temp("native-settings"), temp("native-drag"));
+    pack(&folder);
+    let mut harness = window(&settings, &folder);
+    let mut keys = harness.state().keymap().clone();
+    keys.set("view.browser", vec![suhina_ui::settings::keymap::Shortcut::parse("F4").unwrap()]);
+    harness.state_mut().set_keymap(keys);
+    harness.state_mut().browser.search = "loop".into();
+    harness.run();
+    let before = harness.state().session().unwrap().project().clone();
+    let from = harness.get_by_label(&row("Loop 120bpm.wav")).rect().center();
+    let to = harness.get_by_label("+ Audio track").rect().center() + egui::vec2(0.0, 40.0);
+    harness.hover_at(from);
+    harness.step();
+    harness.drag_at(from);
+    harness.step();
+    harness.hover_at(to);
+    harness.step();
+    harness.input_mut().events.push(egui::Event::Key {
+        key: Key::F4,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.input_mut().events.push(egui::Event::Key {
+        key: Key::F4,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    harness.step();
+    let files = harness.state_mut().take_drag_out().unwrap();
+    assert!(harness.state().settings().browser_open);
+    assert_eq!(files, [folder.join("Loop 120bpm.wav")]);
+    harness.state_mut().drag_out_ended(Ok(false));
+    harness.drop_at(to);
+    harness.step();
+    harness.state_mut().finish_drop();
+    assert!(harness.state_mut().take_drag_out().is_none());
+    assert_eq!(harness.state().session().unwrap().project(), &before);
+    assert!(files[0].is_file());
+    harness.key_press(Key::F4);
+    harness.run();
+    assert!(!harness.state().settings().browser_open);
     let _ = std::fs::remove_dir_all(&settings);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -1282,10 +1443,11 @@ fn the_plug_ins_category_lists_the_instruments_or_the_effects_by_name_and_format
     harness.get_by_label("Show plug-in effects").click();
     harness.run();
     assert!(harness.query_by_label(&row("Zeta Synth")).is_none(), "an instrument");
-    assert!(row_y(&harness, "Alpha Delay") < row_y(&harness, "Alpha Verb"));
+    assert!(row_y(&harness, "Alpha Delay (Stereo)") < row_y(&harness, "Alpha Delay (Mono)"));
+    assert!(row_y(&harness, "Alpha Delay (Mono)") < row_y(&harness, "Alpha Verb"));
     harness.get_by_label("Sort by Name").click();
     harness.run();
-    assert!(row_y(&harness, "Alpha Verb") < row_y(&harness, "Alpha Delay"), "the same column again reverses");
+    assert!(row_y(&harness, "Alpha Verb") < row_y(&harness, "Alpha Delay (Mono)"), "the same column again reverses");
     // The choice is kept for the next start: it is a library command, not the window's.
     let mut view = Library::new(Some(settings.to_path_buf()));
     assert_eq!(view.plugins_view(), suhina_library::store::PluginsView::Effects);
@@ -1403,6 +1565,8 @@ fn the_plug_in_manager_switches_a_plug_in_off_and_the_browser_no_longer_offers_i
     // Every plug-in in one table, sortable by its columns.
     assert!(harness.query_by_label("Sort the plug-ins by Vendor").is_some());
     assert!(harness.query_by_label("Use Alpha Verb").is_some());
+    assert!(harness.query_by_label("Use Alpha Delay (Mono)").is_some());
+    assert!(harness.query_by_label("Use Alpha Delay (Stereo)").is_some());
     // Each row's switch sits a whole row below the one before: a switch takes no room of its
     // own, so the rows after it are not drawn over it.
     let alpha = harness.get_by_label("Use Alpha Verb").rect();
@@ -1421,6 +1585,66 @@ fn the_plug_in_manager_switches_a_plug_in_off_and_the_browser_no_longer_offers_i
     assert!(harness.query_by_label(&row("Zeta Synth")).is_none(), "the browser no longer offers it");
     let _ = std::fs::remove_dir_all(&settings);
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The field a folder's path is typed in has its row to itself, so as much of a long path shows
+/// as the sidebar is wide: Browse… lies on the row under it, not at the field's end.
+#[test]
+fn the_new_folder_field_has_its_row_and_browse_lies_under_it() {
+    let (settings, folder) = (temp("field-row-settings"), temp("field-row"));
+    pack(&folder);
+    let mut harness = window(&settings, &folder);
+    let row = harness.get_by_label("Add folder").rect();
+    harness.get_by_label("Add folder").click();
+    harness.run();
+    let browse = harness.get_by_label("Browse for a folder").rect();
+    assert!(browse.top() >= row.bottom(), "Browse… is under the field's row: {browse:?} against {row:?}");
+    assert!(browse.right() <= row.right(), "and inside the sidebar: {browse:?} against {row:?}");
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Under the field of a folder being added, a button says what the folder is kept for and a
+/// press takes the next choice without closing the field; the folder is added for it, its row
+/// says so, and its menu changes it (`docs/spec/browser.md` › Places).
+#[test]
+fn a_folder_is_added_for_presets_and_its_menu_changes_what_it_is_kept_for() {
+    use suhina_library::FolderContent;
+    use suhina_ui::interaction::pick::PickField;
+    let (settings, folder) = (temp("content-settings"), temp("content"));
+    let other = temp("content-other");
+    pack(&folder);
+    wav(&other.join("Tables").join("Saw.wav"), 0.1);
+    std::fs::write(other.join("Lead.fxp"), b"CcnK").unwrap();
+    let mut harness = window(&settings, &folder);
+    harness.get_by_label("Add folder").click();
+    harness.run();
+    for step in 0..2 {
+        assert!(harness.query_by_label("What the folder is kept for").is_some(), "the choice shows at press {step}");
+        harness.get_by_label("What the folder is kept for").click();
+        harness.run();
+    }
+    assert!(harness.query_by_label("Browse for a folder").is_some(), "the field stays while the choice is made");
+    harness.get_by_label("Browse for a folder").click();
+    harness.run();
+    harness.state_mut().take_pick_request();
+    harness.state_mut().set_picked(PickField::BrowserFolder, other.clone());
+    harness.run();
+    let content = |harness: &mut Harness<'static, App>| {
+        let folders = harness.state_mut().projects_mut().file_library_mut().folders();
+        folders.iter().find(|f| f.path == other).map(|f| f.content)
+    };
+    assert_eq!(content(&mut harness), Some(FolderContent::Presets));
+
+    let name = other.file_name().unwrap().to_string_lossy().to_string();
+    harness.get_by_label(&format!("Place {name}")).click_secondary();
+    harness.run();
+    harness.get_by_label("Keep for samples").click();
+    harness.run();
+    assert_eq!(content(&mut harness), Some(FolderContent::Samples));
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&other);
 }
 
 #[test]
@@ -1475,9 +1699,44 @@ fn a_plugin_drags_to_a_track_from_every_view() {
     harness.get_by_label(&row("Alpha")).click();
     harness.run();
     let before = devices(harness.state());
+    assert!(row_y(&harness, "Alpha Delay (Stereo)") < row_y(&harness, "Alpha Delay (Mono)"));
     let from = harness.get_by_label(&row("Alpha Verb")).rect().center();
     drag(&mut harness, from, to);
     assert!(until(&mut harness, |app| devices(app) == before + 1), "from the tree");
+    let _ = std::fs::remove_dir_all(&settings);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A plug-in's preset file dragged from the browser to a track adds the plug-in it was saved
+/// from (`docs/spec/plugin-hosting.md` › Preset files).
+#[test]
+fn a_plug_ins_preset_file_drags_to_a_track() {
+    let (settings, folder) = (temp("preset-drag-settings"), temp("preset-drag"));
+    let preset = suhina_plugins::vstpreset::write("ABCDEF019182FAEB49746D78426E6477", &[1, 2, 3, 4], None).unwrap();
+    std::fs::write(folder.join("Soft Verb.vstpreset"), preset).unwrap();
+    let mut harness = window_with_plugins(&settings, &folder);
+    harness.get_by_label("Show Presets").click();
+    harness.run();
+    let devices = |app: &App| {
+        app.session().map_or(0, |s| {
+            let p = s.project();
+            let channel = p.tracks.iter().find(|t| t.name == "Bass").and_then(|t| t.channel).unwrap_or(ChannelId(0));
+            p.channel(channel).map_or(0, |c| c.devices.len())
+        })
+    };
+    // The category lists the folder; its presets are under it.
+    let name = folder.file_name().unwrap().to_string_lossy().to_string();
+    harness.get_by_label(&row(&name)).click();
+    harness.run();
+    let before = devices(harness.state());
+    let to = harness.get_by_label("Track Bass").rect().center();
+    let from = harness.get_by_label(&row("Soft Verb.vstpreset")).rect().center();
+    drag(&mut harness, from, to);
+    assert!(
+        until(&mut harness, |app| devices(app) == before + 1),
+        "the preset's plug-in is on the track: {:?}",
+        harness.state().status()
+    );
     let _ = std::fs::remove_dir_all(&settings);
     let _ = std::fs::remove_dir_all(&folder);
 }

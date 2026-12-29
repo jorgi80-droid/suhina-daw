@@ -118,20 +118,31 @@ pub struct MidiPort {
     pub mpe: suhina_session::MpeConfig,
 }
 
-/// The plug-in library as the page and the plug-in manager show it, read through the
-/// `plugin.*` commands.
+/// Each block requests its own data only when drawn, including in search results.
+pub enum PluginSection {
+    Folders,
+    Summary,
+}
+
+/// The plug-in library as the page and the plug-in manager show it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PluginsView {
+    pub summary: Option<suhina_plugins::library::ScanSummary>,
+    pub folders_read: bool,
+    pub manager_read: bool,
     /// The folders scans may look in: the system's standard ones, then the ones added.
     pub folders: Vec<FolderRow>,
     /// Each plug-in found.
     pub found: Vec<PluginRow>,
     /// Files that failed to load, and why.
     pub failed: Vec<(String, String)>,
-    /// Files built for another processor, and why they do not load here.
-    pub incompatible: Vec<(String, String)>,
+    /// Files built for another processor, why they do not load here, and the bundle that
+    /// installs an Audio Unit when the registry names one.
+    pub incompatible: Vec<(String, String, Option<String>)>,
     /// A scan is running in the background.
     pub scanning: bool,
+    pub scan_progress: suhina_plugins::scan::ScanSnapshot,
+    pub scan_elapsed: u64,
     /// The folder typed into the add field, and the format chosen for it.
     pub new_folder: String,
     pub new_format: suhina_plugins::scan::FolderFormat,
@@ -143,7 +154,7 @@ pub struct PluginsView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderRow {
     pub path: String,
-    /// `any`, `vst3`, `clap` or `vst2`.
+    /// `any`, `vst3`, `clap`, `vst2` or `au`.
     pub format: String,
     pub enabled: bool,
     /// One of the system's: it can be switched off, not removed.
@@ -170,6 +181,22 @@ pub struct PluginRow {
     pub hosting: String,
     /// It edits clips over ARA: its instances share their document's process, never one each.
     pub ara: bool,
+    pub ara_disabled: bool,
+    /// The types of preset it opens that another installed plug-in opens too.
+    pub presets: Vec<PresetRow>,
+}
+
+/// A type of preset more than one installed plug-in opens (`plugin.setPresetPlugin`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetRow {
+    /// What the command calls it.
+    pub key: String,
+    /// The files it is, such as `.fxp and .fxb`.
+    pub files: String,
+    /// The plug-in (by spec) it opens in now.
+    pub plugin: String,
+    /// The plug-ins (by spec) to choose from, the default first.
+    pub choices: Vec<String>,
 }
 
 /// What the page or the plug-in manager asks the app to do with the plug-in library.
@@ -179,6 +206,8 @@ pub enum PluginRequest {
     Scan {
         all: bool,
     },
+    /// Stop the running scan, keeping what it read so far (**Stop scan**).
+    StopScan,
     AddFolder(String, suhina_plugins::scan::FolderFormat),
     /// The add row with nothing typed: the app shows the system's folder picker.
     PickFolder,
@@ -187,6 +216,7 @@ pub enum PluginRequest {
     SetFolderEnabled(String, bool),
     /// Switch a plug-in (by spec) on or off.
     SetEnabled(String, bool),
+    SetAraEnabled(String, bool),
     /// Switch several plug-ins (by spec) on or off together (#725).
     SetEnabledMany(Vec<String>, bool),
     /// Mark several plug-ins (by spec) as owned, or take the mark away.
@@ -194,6 +224,9 @@ pub enum PluginRequest {
     /// How several plug-ins' (by spec) instances share host processes, from their next start:
     /// `binary`, `vendor` or `instance` (`plugin.setHosting`).
     SetHostingMany(Vec<String>, String),
+    /// The plug-in (by spec) a type of preset opens in, or the default again
+    /// (`plugin.setPresetPlugin`).
+    SetPresetPlugin(String, Option<String>),
     /// Read these files again now, one after another.
     ScanFiles(Vec<String>),
     /// Show a file in the system's file manager (Explorer, Finder), picked in its folder.
@@ -486,6 +519,7 @@ pub struct Outcome {
 pub struct Sources<'a> {
     pub about: &'a About,
     pub plugins: &'a mut PluginsView,
+    pub read_plugins: &'a mut dyn FnMut(&mut PluginsView, PluginSection),
     pub themes: &'a ThemesView,
     pub keymap: &'a mut Keymap,
     /// The most color tags the browser may have now.
@@ -608,6 +642,7 @@ pub struct Cx<'a> {
     pub settings: &'a mut Settings,
     pub about: &'a About,
     pub plugins: &'a mut PluginsView,
+    pub read_plugins: &'a mut dyn FnMut(&mut PluginsView, PluginSection),
     pub themes: &'a ThemesView,
     pub keymap: &'a mut Keymap,
     pub tag_limit: usize,
@@ -852,6 +887,16 @@ impl Cx<'_> {
             self.settings.freeze_space_custom = value;
             self.outcome.changed = true;
         }
+    }
+
+    pub fn audio_sharing(&mut self, row: Rect) {
+        self.on_off(row, |s| &mut s.mcp_audio);
+        let start = Pos2::new(control_x(row) + SWITCH_WIDTH + 10.0, row.top());
+        let rect = Rect::from_min_size(start, Vec2::new(90.0, SEGMENT));
+        self.ui.put(
+            rect,
+            egui::Hyperlink::from_label_and_url("Learn more", "https://suhina.org/settings/?category=Agents"),
+        );
     }
 
     /// A switch for the yes/no setting `field` gives.
@@ -1307,7 +1352,7 @@ fn page_body(
     outcome: &mut Outcome,
     page: Rect,
 ) -> f32 {
-    let Sources { about, plugins, themes, keymap, tag_limit } = sources;
+    let Sources { about, plugins, read_plugins, themes, keymap, tag_limit } = sources;
     let painter = ui.painter().clone();
     let words = state.words();
     let shown = state.page;
@@ -1318,6 +1363,7 @@ fn page_body(
         settings,
         about,
         plugins,
+        read_plugins,
         themes,
         keymap,
         tag_limit,
@@ -1392,7 +1438,8 @@ fn page_body(
                 draw(&mut cx, r);
                 let status = cx.note.take();
                 let name_rect = cx.label.take().unwrap_or(r);
-                let how = cx.settings.setting_descriptions;
+                let how =
+                    if entry.keys == ["mcp_audio"] { Descriptions::Shown } else { cx.settings.setting_descriptions };
                 // Shown under the name, the description is the row's second line, with what the
                 // setting reports now (the last backup) after it.
                 let second = match (how, status) {
@@ -1496,6 +1543,7 @@ pub(crate) fn shortcuts_block(cx: &mut Cx<'_>, y: &mut f32) {
 /// Plug-ins › Library: folders, scanning and what was found.
 pub(crate) fn plugin_library(cx: &mut Cx<'_>, y: &mut f32) {
     let bottom = cx.page.bottom();
+    (cx.read_plugins)(cx.plugins, PluginSection::Folders);
     if let Some(request) = plugin_folders(cx.ui, cx.painter, cx.page, y, bottom, cx.plugins) {
         cx.outcome.plugins = Some(request);
     }
@@ -1503,6 +1551,9 @@ pub(crate) fn plugin_library(cx: &mut Cx<'_>, y: &mut f32) {
 
 /// Plug-ins › Actions: scanning and the plug-in manager.
 pub(crate) fn plugin_buttons(cx: &mut Cx<'_>, y: &mut f32) {
+    if !cx.plugins.scanning {
+        (cx.read_plugins)(cx.plugins, PluginSection::Summary);
+    }
     if let Some(request) = plugin_actions(cx.ui, cx.painter, cx.page, y, cx.plugins) {
         cx.outcome.plugins = Some(request);
     }
@@ -2608,6 +2659,7 @@ pub(crate) fn plugin_folders(
         "vst3" => "VST3",
         "clap" => "CLAP",
         "vst2" => "VST2",
+        "au" => "AU",
         "any" if mac => "CLAP, VST3 and VST2",
         _ => "CLAP and VST3",
     };
@@ -2654,8 +2706,13 @@ pub(crate) fn plugin_folders(
     *y += 4.0;
     let r = line(y, 20.0);
     let add = Rect::from_min_max(Pos2::new(r.right() - 64.0, r.top()), r.max);
+    let addable: Vec<FolderFormat> = FolderFormat::ADDABLE.into_iter().filter(|format| format.supported()).collect();
+    if !plugins.new_format.supported() {
+        plugins.new_format = FolderFormat::Any;
+    }
+    let count = addable.len() as f32;
     let formats = Rect::from_min_max(
-        Pos2::new(add.left() - 4.0 - 4.0 * 52.0, r.top() + 2.0),
+        Pos2::new(add.left() - 4.0 - count * 52.0, r.top() + 2.0),
         Pos2::new(add.left() - 4.0, r.bottom() - 2.0),
     );
     let field = Rect::from_min_max(r.min, Pos2::new(formats.left() - 4.0, r.bottom()));
@@ -2668,16 +2725,15 @@ pub(crate) fn plugin_folders(
     );
     edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Plug-in folder to add"));
     widgets::input_line(ui, &edit);
-    let width = formats.width() / 4.0;
-    for (index, (format, title)) in [
-        (FolderFormat::Any, "All"),
-        (FolderFormat::Vst3, "VST3"),
-        (FolderFormat::Clap, "CLAP"),
-        (FolderFormat::Vst2, "VST2"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let width = formats.width() / count;
+    for (index, format) in addable.into_iter().enumerate() {
+        let title = match format {
+            FolderFormat::Any => "All",
+            FolderFormat::Vst3 => "VST3",
+            FolderFormat::Clap => "CLAP",
+            FolderFormat::Vst2 => "VST2",
+            FolderFormat::Au => "AU",
+        };
         let cell = Rect::from_min_size(
             Pos2::new(formats.left() + index as f32 * width, formats.top()),
             Vec2::new(width - 1.0, formats.height()),
@@ -2730,33 +2786,40 @@ fn plugin_actions(
     // Scanning.
     let r = line(y, SETTING_ROW);
     let summary = if plugins.scanning {
-        "Scanning: each file is loaded in a separate process, so a plug-in that crashes is only reported".to_string()
+        crate::settings::plugin_manager::scan_detail(&plugins.scan_progress, plugins.scan_elapsed)
     } else {
-        let off = plugins.found.iter().filter(|p| !p.enabled).count();
-        let mut summary = format!("{} plug-ins found", plugins.found.len());
-        if off > 0 {
-            summary.push_str(&format!(" ({off} switched off)"));
+        let counts = plugins.summary.unwrap_or_default();
+        let mut summary = format!("{} plug-ins found", counts.found);
+        if counts.disabled > 0 {
+            summary.push_str(&format!(" ({} switched off)", counts.disabled));
         }
-        summary.push_str(&format!(", {} files failed to load", plugins.failed.len()));
-        if !plugins.incompatible.is_empty() {
-            summary.push_str(&format!(", {} built for another processor", plugins.incompatible.len()));
+        summary.push_str(&format!(", {} files failed to load", counts.failed));
+        if counts.incompatible > 0 {
+            summary.push_str(&format!(", {} built for another processor", counts.incompatible));
         }
         summary
     };
     label(painter, r, "Scan", &summary);
     let buttons = control_rect(r, 2);
-    let half = (buttons.width() - 1.0) / 2.0;
-    for (index, (text, all)) in [("Scan", false), ("Rescan all", true)].into_iter().enumerate() {
-        let cell = Rect::from_min_size(
-            Pos2::new(buttons.left() + index as f32 * (half + 1.0), buttons.top()),
-            Vec2::new(half, buttons.height()),
-        );
-        // Push buttons, `:disabled` while a scan runs.
-        let area = widgets::cell(ui, cell, !plugins.scanning);
-        let response = widgets::button_area(&area, cell, Id::unique(("scan", index)), text);
-        widgets::push_face(&area, painter, cell, &response, (text, widgets::Push::Plain), None);
-        if response.clicked() && !plugins.scanning {
-            request = Some(PluginRequest::Scan { all });
+    // While a scan runs, **Stop scan** takes the place of both scan buttons.
+    if plugins.scanning {
+        let response = widgets::button_area(ui, buttons, Id::unique("stop-scan"), "Stop scan");
+        widgets::push_face(ui, painter, buttons, &response, ("Stop scan", widgets::Push::Plain), None);
+        if response.clicked() {
+            request = Some(PluginRequest::StopScan);
+        }
+    } else {
+        let half = (buttons.width() - 1.0) / 2.0;
+        for (index, (text, all)) in [("Scan", false), ("Rescan all", true)].into_iter().enumerate() {
+            let cell = Rect::from_min_size(
+                Pos2::new(buttons.left() + index as f32 * (half + 1.0), buttons.top()),
+                Vec2::new(half, buttons.height()),
+            );
+            let response = widgets::button_area(ui, cell, Id::unique(("scan", index)), text);
+            widgets::push_face(ui, painter, cell, &response, (text, widgets::Push::Plain), None);
+            if response.clicked() {
+                request = Some(PluginRequest::Scan { all });
+            }
         }
     }
 
@@ -3572,6 +3635,15 @@ const MAX_BUTTONS: usize = 5;
 /// The width of a switch.
 const SWITCH_WIDTH: f32 = 34.0;
 
+/// Keep the thumb concentric with a pill track and square on square themes.
+fn switch_thumb(track: Rect, radius: f32, lit: f32) -> (Rect, f32) {
+    let inset = 2.0;
+    let inner = track.shrink(inset);
+    let x = inner.left() + lit * (inner.width() - inner.height());
+    let thumb = Rect::from_min_size(Pos2::new(x, inner.top()), Vec2::splat(inner.height()));
+    (thumb, (radius - inset).clamp(0.0, inner.height() / 2.0))
+}
+
 /// A switch on the right of `row` for a yes/no setting: one control, labelled with the setting's
 /// name. Returns the new value when it is clicked.
 fn switch(ui: &Ui, painter: &egui::Painter, row: Rect, name: &str, on: bool) -> Option<bool> {
@@ -3590,14 +3662,13 @@ fn switch(ui: &Ui, painter: &egui::Painter, row: Rect, name: &str, on: bool) -> 
     let (fill, _) = lit.colors();
     lit.el.paint_over(painter, track, crate::kit::element::Native { radius: 0.0, fill }, lit.toggle.image(lit.lit));
     let widgets::Lit { el, lit, .. } = lit;
+    let radius = el.radius_or(0.);
     drop(el);
-    let knob_width = SEGMENT - 4.0;
-    let x = track.left() + 2.0 + lit * (track.width() - 4.0 - knob_width);
-    let knob = Rect::from_min_size(Pos2::new(x, track.top() + 2.0), Vec2::new(knob_width, SEGMENT - 4.0));
+    let (knob, knob_radius) = switch_thumb(track, radius, lit);
     // The knob's lit color contrasts with the lit track: an opaque ground, else the inverse text.
     let ground = crate::kit::style_class::opaque_surface_or(crate::kit::element::app_fill("window"));
     let ground = if ground.a() == u8::MAX { ground } else { crate::kit::element::app_fill("knob") };
-    painter.rect_filled(knob, 0.0, motion::mix(ink().caption, ground, lit));
+    painter.rect_filled(knob, knob_radius, motion::mix(ink().caption, ground, lit));
     response.clicked().then_some(!on)
 }
 

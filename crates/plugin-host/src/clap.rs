@@ -7,9 +7,9 @@
 //! and serves the plug-in's main-thread callbacks; the started audio processor lives on the
 //! audio thread, which serves blocks from the link. Every audio port the plug-in declares
 //! (`audio-ports`) gets a buffer with the channels it declared, as CLAP requires: a plug-in
-//! may read every channel of every port. The link's channels go to the main input port's first
-//! channels and come from the main output port's (a mono one feeds them all); the other
-//! channels and ports get silence. A plug-in without the extension gets one input and one
+//! may read every channel of every port. The main ports follow [`crate::audio::feed_main`]
+//! and [`crate::audio::collect_main`]. The first side input can receive a separate key.
+//! A plug-in without the extension gets one input and one
 //! output port with the link's channels. Notes go to note port 0 as note events; controllers
 //! and pitch bend as MIDI events. The host serves the plug-in's timers on every system and, on Unix, the
 //! descriptors it waits on (`timer-support`, `posix-fd-support`; [`crate::run_loop`]), from its
@@ -24,7 +24,8 @@
 //! A plug-in is named `clap:<file>` (the first plug-in in the file) or `clap:<file>#<id>`, or
 //! `test:clap` for the gain plug-in built into the host for tests ([`crate::test_clap`]), or
 //! `test:clap-mix` for the same gain mixing its first two channels into the first, or
-//! `test:clap-delay` for the delay whose latency is a parameter ([`crate::test_clap_delay`]), or
+//! `test:clap-delay` for the delay whose latency is a parameter ([`crate::test_clap_delay`],
+//! and `test:clap-delay-tone` for its constant-output variant), or
 //! `test:clap-ports` for the one with a rack's port layout ([`crate::test_clap_ports`]).
 
 use std::ffi::CString;
@@ -336,6 +337,19 @@ pub(crate) struct ClapPlugin {
     name: String,
 }
 
+/// Whether `spec` names a CLAP plug-in built into the host for tests.
+pub(crate) fn is_test(spec: &str) -> bool {
+    matches!(
+        spec,
+        "test:clap"
+            | "test:clap-mix"
+            | "test:clap-mono"
+            | "test:clap-delay"
+            | "test:clap-delay-tone"
+            | "test:clap-ports"
+    )
+}
+
 /// The entry `spec` names: a CLAP file, or the built-in test plug-in. Also returns the plug-in
 /// id asked for, if any.
 fn entry(spec: &str) -> Result<(PluginEntry, Option<String>), String> {
@@ -351,6 +365,16 @@ fn entry(spec: &str) -> Result<(PluginEntry, Option<String>), String> {
     }
     if spec == "test:clap-delay" {
         let entry = PluginEntry::load_from_clack::<crate::test_clap_delay::Entry>(c"suhina-test-clap-delay")
+            .map_err(|e| format!("test plug-in: {e}"))?;
+        return Ok((entry, None));
+    }
+    if spec == "test:clap-delay-tone" {
+        let entry = PluginEntry::load_from_clack::<crate::test_clap_delay::ToneEntry>(c"suhina-test-clap-delay-tone")
+            .map_err(|e| format!("test plug-in: {e}"))?;
+        return Ok((entry, None));
+    }
+    if spec == "test:clap-mono" {
+        let entry = PluginEntry::load_from_clack::<crate::test_clap_ports::MonoEntry>(c"suhina-test-clap-mono")
             .map_err(|e| format!("test plug-in: {e}"))?;
         return Ok((entry, None));
     }
@@ -680,6 +704,11 @@ impl ClapPlugin {
     /// A size the editor got since this was last asked.
     pub(crate) fn editor_resized(&mut self) -> Option<crate::window::Size> {
         self.editor.as_mut().and_then(|e| e.resized.take())
+    }
+
+    /// The window the open editor is in.
+    pub(crate) fn editor_window(&self) -> Option<crate::window::WindowId> {
+        self.editor.as_ref().map(|editor| editor.window.id())
     }
 
     pub(crate) fn close_editor(&mut self) {
@@ -1123,7 +1152,8 @@ fn push_event(buffer: &mut EventBuffer, event: &Event) {
         | EventKind::Beat { .. }
         | EventKind::Bar { .. }
         | EventKind::Cycle { .. }
-        | EventKind::CycleSeconds { .. } => {}
+        | EventKind::CycleSeconds { .. }
+        | EventKind::Expression { .. } => {}
     }
 }
 

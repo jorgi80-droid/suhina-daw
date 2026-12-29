@@ -85,6 +85,14 @@ static PLUGIN_COMMANDS: &[CommandSpec<Projects>] = &[
         policy: Policy { agents: Agents::NotWhenAttached(Agents::SETTINGS), ..Policy::DEFAULT },
     },
     CommandSpec {
+        id: "plugin.setAraEnabled",
+        label: "Allow or disable ARA clip editing for one plug-in while keeping ordinary inserts available",
+        params: &[param("plugin", ParamType::Text, "plug-in spec, id or name"), ENABLED],
+        kind: CommandKind::on(crate::commands::Target::Plugins, crate::commands::Effect::Change),
+        run: set_ara_enabled,
+        policy: Policy { agents: Agents::NotWhenAttached(Agents::SETTINGS), ..Policy::DEFAULT },
+    },
+    CommandSpec {
         id: "plugin.setOwned",
         label: "Mark an installed plug-in as owned, or take the mark away: a mark for the user's own plug-ins among a vendor's bundle that installs them all, naming the product (vendor and name), so every format of it is owned; what is offered and loaded does not change",
         params: &[
@@ -127,6 +135,21 @@ static PLUGIN_COMMANDS: &[CommandSpec<Projects>] = &[
         policy: Policy { agents: Agents::NotWhenAttached(Agents::SETTINGS), ..Policy::DEFAULT },
     },
     CommandSpec {
+        id: "plugin.setPresetPlugin",
+        label: "Choose which installed plug-in a type of preset opens in when it is dropped on a track or added with device.add: one of those plugin.list gives in the type's choices; by default a VST3 comes before a VST2",
+        params: &[
+            param(
+                "type",
+                ParamType::Text,
+                "the type of preset, from the presets of plugin.list: vst2:<id> (.fxp and .fxb of that VST2 plug-in) or an extension",
+            ),
+            optional("plugin", ParamType::Text, "plug-in spec, id or name (without it: the default again)"),
+        ],
+        kind: CommandKind::on(crate::commands::Target::Plugins, crate::commands::Effect::Change),
+        run: set_preset_plugin,
+        policy: Policy { agents: Agents::NotWhenAttached(Agents::SETTINGS), ..Policy::DEFAULT },
+    },
+    CommandSpec {
         id: "plugin.check",
         label: "List a project's plug-in devices and the installed plug-in found for each: how it was found (same, declared, vst2-id, same-name, newer-version) and whether its saved settings are promised to carry over",
         params: &[optional("project", ParamType::Integer, "project id, from project.list (default the active one)")],
@@ -164,27 +187,39 @@ fn list(projects: &mut Projects, params: &Value) -> Result<Value, CommandError> 
         hosting.keys().filter(|spec| !library.is_enabled(spec)).cloned().collect();
     // A mark names the product (vendor and name), so every format of it is owned.
     let marks: std::collections::HashSet<String> = library.owned_keys().into_iter().collect();
+    let presets = preset_choices(projects);
     let catalog = projects.library_mut().catalog();
+    // Resolve install locations in bulk. Like bundle_for, take the first entry for a path.
+    let mut bundles = std::collections::HashMap::new();
+    for entry in catalog.entries() {
+        bundles.entry(&entry.path).or_insert(entry.bundle.as_deref());
+    }
     let plugins: Vec<Value> = catalog
-        .plugins()
-        .map(|p| {
+        .listed_plugins()
+        .map(|(p, shown_name)| {
+            let spec = p.spec();
+            let ara_enabled = catalog.ara_enabled(&spec);
             json!({
+                "presets": presets.get(&spec).cloned().unwrap_or_default(),
                 "format": p.format(),
                 "id": p.id,
+                "spec": spec,
                 "name": p.name,
+                "shown_name": shown_name,
                 "vendor": p.vendor,
                 "type": if crate::is_instrument(p) { "instrument" } else { "effect" },
                 "version": p.version,
                 "features": p.features,
-                "ara": p.ara,
-                "file": p.path.display().to_string(),
-                "hosting": hosting.get(&p.spec()).copied().unwrap_or_default().name(),
-                "enabled": !off.contains(&p.spec()),
+                "ara": p.ara && ara_enabled,
+                "ara_disabled": !ara_enabled,
+                "file": bundles.get(&p.path).copied().flatten().unwrap_or(&p.path).display().to_string(),
+                "hosting": hosting.get(&spec).copied().unwrap_or_default().name(),
+                "enabled": !off.contains(&spec),
                 "owned": marks.contains(&suhina_plugins::library::product_key(&p.vendor, &p.name)),
             })
         })
         .collect();
-    let failed = file_reasons(catalog.failed());
+    let failed = file_reasons(catalog.failed().map(|(file, why)| (file, why, None)));
     let incompatible = file_reasons(catalog.incompatible());
     let mut listed = json!({ "plugins": plugins, "failed": failed, "incompatible": incompatible });
     if ignored {
@@ -207,9 +242,17 @@ fn report(report: &Report, found: usize) -> Value {
     })
 }
 
-/// Files with why each gave no plug-ins, as `plugin.list` lists them.
-fn file_reasons<'a>(list: impl Iterator<Item = (&'a Path, &'a str)>) -> Vec<Value> {
-    list.map(|(file, why)| json!({ "file": file.display().to_string(), "reason": why })).collect()
+/// Files with why each gave no plug-ins, and the bundle that installs an Audio Unit, as
+/// `plugin.list` lists them.
+fn file_reasons<'a>(list: impl Iterator<Item = (&'a Path, &'a str, Option<&'a Path>)>) -> Vec<Value> {
+    list.map(|(file, why, bundle)| {
+        let mut value = json!({ "file": file.display().to_string(), "reason": why });
+        if let Some(bundle) = bundle {
+            value["bundle"] = json!(bundle.display().to_string());
+        }
+        value
+    })
+    .collect()
 }
 
 /// Files with why each gave no plug-ins, as the reports list them.
@@ -246,7 +289,11 @@ fn folders(projects: &mut Projects, _: &Value) -> Result<Value, CommandError> {
 fn add_folder(projects: &mut Projects, params: &Value) -> Result<Value, CommandError> {
     let format = match Args::new(params).value("format") {
         None => FolderFormat::Any,
-        Some(v) => v.as_str().and_then(FolderFormat::parse).ok_or("format must be any, vst3, clap or vst2")?,
+        Some(v) => match v.as_str().and_then(FolderFormat::parse) {
+            Some(format) if format.supported() => format,
+            Some(_) => return Err("Audio Unit folders are macOS only".into()),
+            None => return Err("format must be any, vst3, clap, vst2 or au".into()),
+        },
     };
     let added = projects.library_mut().add_folder_as(folder_param(params)?, format)?;
     Ok(json!({ "added": added, "folders": paths(&projects.library_mut().custom_folders()) }))
@@ -256,6 +303,54 @@ fn set_folder_enabled(projects: &mut Projects, params: &Value) -> Result<Value, 
     let enabled = Args::new(params).bool("enabled")?;
     let changed = projects.library_mut().set_folder_enabled(folder_param(params)?, enabled)?;
     Ok(json!({ "changed": changed, "enabled": enabled }))
+}
+
+/// For each plug-in (by spec) that opens a type of preset another installed one opens too: those
+/// types, each with the files it is, the plug-in it opens in now and the ones to choose from.
+/// Plug-ins switched off are neither offered nor chosen.
+fn preset_choices(projects: &mut Projects) -> std::collections::HashMap<String, Vec<Value>> {
+    let env = projects.plugin_env();
+    let mut choices: std::collections::HashMap<String, Vec<Value>> = Default::default();
+    for (kind, candidates) in env.catalog.shared_preset_openers() {
+        let chosen = env.choose_opener(kind, false, &candidates);
+        let openers: Vec<String> = candidates.into_iter().map(|p| p.spec()).collect();
+        let row = json!({
+            "type": kind.key(),
+            "files": kind.files(),
+            "plugin": chosen.map(|p| p.spec()),
+            "choices": openers,
+        });
+        for spec in openers {
+            choices.entry(spec).or_default().push(row.clone());
+        }
+    }
+    choices
+}
+
+fn set_preset_plugin(projects: &mut Projects, params: &Value) -> Result<Value, CommandError> {
+    let args = Args::new(params);
+    let kind = args
+        .raw_str("type")
+        .and_then(suhina_plugins::preset_file::PresetType::parse)
+        .ok_or("type must be a type of preset as the presets of plugin.list give it: vst2:<id> or an extension")?;
+    let library = projects.library_mut();
+    let Some(name) = args.opt_text("plugin")? else {
+        library.set_preset_plugin(kind, None)?;
+        return Ok(json!({ "type": kind.key(), "plugin": null }));
+    };
+    let catalog = library.enabled_catalog();
+    let openers = catalog.preset_openers(kind);
+    let plugin = openers
+        .iter()
+        .find(|p| p.spec() == name)
+        .or_else(|| openers.iter().find(|p| p.id == name || p.name == name))
+        .ok_or_else(|| {
+            let names: Vec<String> = openers.iter().map(|p| p.spec()).collect();
+            format!("{name:?} does not open {} presets of this type; these do: {}", kind.files(), names.join(", "))
+        })?;
+    let spec = plugin.spec();
+    library.set_preset_plugin(kind, Some(&spec))?;
+    Ok(json!({ "type": kind.key(), "plugin": spec }))
 }
 
 /// The plug-ins a switch or a mark acts on: `plugin`, one name, id or spec, or `plugins`, a list
@@ -345,6 +440,25 @@ fn scan_file(projects: &mut Projects, params: &Value) -> Result<Value, CommandEr
     Ok(report(&done, found))
 }
 
+fn set_ara_enabled(projects: &mut Projects, params: &Value) -> Result<Value, CommandError> {
+    let name = Args::new(params).raw_str("plugin").ok_or("plugin must be a plug-in name, id or spec")?;
+    let enabled = Args::new(params).bool("enabled")?;
+    let library = projects.library_mut();
+    let catalog = library.catalog();
+    let plugin = catalog
+        .plugins()
+        .find(|p| p.spec() == name)
+        .or_else(|| catalog.find(name))
+        .ok_or_else(|| format!("no plug-in {name:?} in the catalog"))?;
+    let spec = plugin.spec();
+    if !plugin.ara && catalog.ara_enabled(&spec) {
+        return Err("this plug-in has no detected ARA support".into());
+    }
+    let name = plugin.name.clone();
+    library.set_ara_enabled(&spec, enabled)?;
+    Ok(json!({"plugin": name, "spec": spec, "enabled": enabled}))
+}
+
 fn set_hosting(projects: &mut Projects, params: &Value) -> Result<Value, CommandError> {
     use suhina_plugins::library::Hosting;
     let name = Args::new(params).raw_str("plugin").ok_or("plugin must be a plug-in name, id or file")?;
@@ -359,7 +473,7 @@ fn set_hosting(projects: &mut Projects, params: &Value) -> Result<Value, Command
         .find(name)
         .or_else(|| catalog.plugins().find(|p| p.spec() == name))
         .ok_or_else(|| format!("no plug-in {name:?} in the catalog; plugin.list lists them"))?;
-    if hosting == Hosting::Instance && plugin.ara {
+    if hosting == Hosting::Instance && plugin.ara && catalog.ara_enabled(&plugin.spec()) {
         return Err(format!(
             "{} edits clips over ARA, so its instances share one process with the document they edit; \
              choose binary or vendor",
@@ -381,9 +495,16 @@ fn remove_folder(projects: &mut Projects, params: &Value) -> Result<Value, Comma
 fn found<'a>(catalog: &'a Catalog, kind: &DeviceKind, name: &str) -> Option<Option<Match<'a>>> {
     match kind {
         DeviceKind::Vst3 { id } => Some(catalog.match_vst3(id, name)),
-        DeviceKind::Vst2 { id } => Some(catalog.match_vst2(*id, name)),
+        DeviceKind::Vst2 { id, inputs: Some(inputs) } => Some(catalog.match_vst2_build(*id, *inputs as u8)),
+        DeviceKind::Vst2 { id, inputs: None } => Some(catalog.match_vst2(*id, name)),
         DeviceKind::Clap { id } => Some(catalog.match_clap(id, name)),
-        DeviceKind::Builtin(_) | DeviceKind::Sd | DeviceKind::Foreign { .. } | DeviceKind::Group(_) => None,
+        DeviceKind::Au { id } => Some(catalog.match_au(id, name)),
+        DeviceKind::Au3 { id } => Some(catalog.match_au3(id, name)),
+        DeviceKind::Builtin(_)
+        | DeviceKind::Sd
+        | DeviceKind::Faust { .. }
+        | DeviceKind::Foreign { .. }
+        | DeviceKind::Group(_) => None,
     }
 }
 
@@ -400,10 +521,13 @@ pub fn device_plugin<'a>(catalog: &'a Catalog, device: &Device) -> Option<(Match
 fn device_format(kind: &DeviceKind) -> (&'static str, String) {
     match kind {
         DeviceKind::Vst3 { id } => ("vst3", id.clone()),
-        DeviceKind::Vst2 { id } => ("vst2", format!("{id:08X}")),
+        DeviceKind::Vst2 { id, .. } => ("vst2", format!("{id:08X}")),
         DeviceKind::Clap { id } => ("clap", id.clone()),
+        DeviceKind::Au { id } => ("au", id.clone()),
+        DeviceKind::Au3 { id } => ("au3", id.clone()),
         DeviceKind::Builtin(id) => ("builtin", id.clone()),
         DeviceKind::Sd => ("sd", String::new()),
+        DeviceKind::Faust { path } => ("faust", path.clone()),
         DeviceKind::Foreign { id, .. } => ("foreign", id.clone()),
         DeviceKind::Group(_) => ("group", String::new()),
     }
@@ -432,6 +556,9 @@ fn check(projects: &mut Projects, params: &Value) -> Result<Value, CommandError>
                 "channel": channel, "device": device.name, "format": format, "id": id,
                 "has_state": device.state.is_some(),
             });
+            if let DeviceKind::Vst2 { inputs: Some(inputs), .. } = device.kind {
+                entry["inputs"] = json!(inputs as u8);
+            }
             match result {
                 Some(m) => {
                     entry["found"] = json!({

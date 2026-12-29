@@ -22,6 +22,7 @@
 //! Only the first three promise that the saved state carries over; for the last two the state
 //! is handed over and the plug-in decides whether it reads it.
 
+use crate::preset_file::{self, OwnPreset, PresetType};
 use crate::scan::{Catalog, PluginInfo};
 
 /// How the installed plug-in was found, most certain first.
@@ -33,8 +34,7 @@ pub enum How {
     SameName,
     NewerVersion,
     /// The scanned VST2 plug-in itself, loaded by the VST2 host (ADR 0022): the state is
-    /// the plug-in's own form. A project's VST2 plug-in still prefers a VST3 or CLAP copy
-    /// when one is installed (ADR 0006 decision 8), so this is the last resort.
+    /// the plug-in's own form. A saved input count identifies the requested build.
     Itself,
 }
 
@@ -182,7 +182,108 @@ fn natives<'a>(candidates: impl Iterator<Item = &'a PluginInfo>) -> Vec<&'a Plug
     if native.is_empty() { all } else { native }
 }
 
+/// Whether `feature` is one of the channel words a scan records (`mono`, `stereo`).
+fn channel_word(feature: &str) -> bool {
+    feature.eq_ignore_ascii_case("mono") || feature.eq_ignore_ascii_case("stereo")
+}
+
+/// A plug-in's features without the channel words: what kind of product it is.
+fn kind_features(plugin: &PluginInfo) -> impl Iterator<Item = &String> {
+    plugin.features.iter().filter(|f| !channel_word(f))
+}
+
+/// The VST2 id a VST3 class id is derived from ([`derived_from`]).
+fn vst2_id_in(class_id: &str) -> Option<u32> {
+    let id = class_id.get(6..14).filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let id = u32::from_str_radix(id, 16).ok()?;
+    derived_from(class_id, id).then_some(id)
+}
+
+/// The types of preset `plugin` may open: what [`Catalog::preset_openers`] finds it for.
+pub fn preset_types(plugin: &PluginInfo) -> Vec<PresetType> {
+    let mut types = Vec::new();
+    match plugin.format() {
+        "vst2" => types.extend(u32::from_str_radix(&plugin.id, 16).ok().map(PresetType::Vst2)),
+        "vst3" => {
+            for id in std::iter::once(&plugin.id).chain(&plugin.replaces).filter_map(|id| vst2_id_in(id)) {
+                if !types.contains(&PresetType::Vst2(id)) {
+                    types.push(PresetType::Vst2(id));
+                }
+            }
+        }
+        _ => {}
+    }
+    types.extend(preset_file::OWN.iter().filter(|own| opens_own(plugin, own)).map(PresetType::Own));
+    types
+}
+
+/// Whether `plugin` is the one `own` belongs to: by its class id, or by its name with the same
+/// version number or a later one.
+fn opens_own(plugin: &PluginInfo, own: &OwnPreset) -> bool {
+    if plugin.format() == "vst3" && plugin.id.eq_ignore_ascii_case(own.vst3) {
+        return true;
+    }
+    let (wanted, oldest) = versioned(&words(own.plugin));
+    let (name, version) = versioned(&product_words(&plugin.name, &plugin.vendor));
+    name == wanted && version >= oldest
+}
+
+/// Keep the same format, architecture and build preferences for opening a single
+/// preset and listing every choice. Partition preserves catalog order within each format.
+fn ordered_openers<'a>(kind: PresetType, candidates: impl Iterator<Item = &'a PluginInfo>) -> Vec<&'a PluginInfo> {
+    let (vst3, others): (Vec<_>, Vec<_>) = candidates.partition(|p| p.format() == "vst3");
+    let mut list = natives(vst3.into_iter());
+    if let PresetType::Own(own) = kind {
+        list.sort_by_key(|p| !p.id.eq_ignore_ascii_case(own.vst3));
+    }
+    let mut others = natives(others.into_iter());
+    // A VST2 id can belong to unrelated products. Only prefer the stereo
+    // build of the product that would otherwise open this preset.
+    if matches!(kind, PresetType::Vst2(_))
+        && let Some(first) = others.first()
+        && first.build_inputs() == Some(1)
+        && let Some(index) = others.iter().position(|p| p.is_stereo_build_of(first))
+    {
+        others.swap(0, index);
+    }
+    list.extend(others);
+    list
+}
+
 impl Catalog {
+    /// The installed plug-ins that may open presets of `kind`, the one that does by default first:
+    /// a VST3 before the other formats. A VST3 stands in for a VST2 plug-in when it says so or its
+    /// class id is derived from that plug-in's id.
+    pub fn preset_openers(&self, kind: PresetType) -> Vec<&PluginInfo> {
+        let candidates = self.plugins().filter(|p| preset_types(p).contains(&kind));
+        ordered_openers(kind, candidates)
+    }
+
+    /// The choices for the manager, in preset key order. Classify each plug-in once even
+    /// when many products each have two builds. A single opener needs no selector.
+    pub fn shared_preset_openers(&self) -> impl Iterator<Item = (PresetType, Vec<&PluginInfo>)> {
+        self.shared_openers_by(preset_types)
+    }
+
+    fn shared_openers_by(
+        &self,
+        mut types: impl FnMut(&PluginInfo) -> Vec<PresetType>,
+    ) -> impl Iterator<Item = (PresetType, Vec<&PluginInfo>)> {
+        let mut groups = std::collections::BTreeMap::new();
+        for plugin in self.plugins() {
+            for kind in types(plugin) {
+                groups.entry(kind.key()).or_insert_with(|| (kind, Vec::new())).1.push(plugin);
+            }
+        }
+        groups.into_values().filter_map(|(kind, candidates)| {
+            if candidates.len() < 2 {
+                return None;
+            }
+            let openers = ordered_openers(kind, candidates.into_iter());
+            (openers.len() > 1).then_some((kind, openers))
+        })
+    }
+
     fn vst3_plugins(&self) -> impl Iterator<Item = &PluginInfo> {
         self.plugins().filter(|p| p.format() == "vst3")
     }
@@ -201,6 +302,30 @@ impl Catalog {
         self.match_name(name)
     }
 
+    /// A chosen build must still be present. A replacement that can read the state
+    /// does not guarantee the same channel layout.
+    pub fn match_vst2_build(&self, id: u32, inputs: u8) -> Option<Match<'_>> {
+        self.vst2_build(id, Some(inputs))
+    }
+
+    fn vst2_build(&self, id: u32, inputs: Option<u8>) -> Option<Match<'_>> {
+        let wanted = format!("{id:08X}");
+        // Prefer a native copy over a bridged one within the requested width.
+        let candidates =
+            natives(self.plugins().filter(|p| {
+                p.id == wanted && p.format() == "vst2" && inputs.is_none_or(|n| p.build_inputs() == Some(n))
+            }));
+        let first = *candidates.first()?;
+        // Width was absent from older scans. Keep the original file order for older projects.
+        let same_product = candidates.iter().all(|other| {
+            other.name == first.name
+                && other.vendor == first.vendor
+                && other.version == first.version
+                && kind_features(other).eq(kind_features(first))
+        });
+        same_product.then_some(Match { plugin: first, how: How::Itself })
+    }
+
     /// The installed plug-in for a VST2 device with id `id`, saved under `name`.
     pub fn match_vst2(&self, id: u32, name: &str) -> Option<Match<'_>> {
         let found = |how, plugin| Some(Match { plugin, how });
@@ -214,21 +339,8 @@ impl Catalog {
         // saved VST2 state with yes and read none of it (ADR 0006 decision 8, Amendment: the
         // VST2 itself first). Identical product metadata at multiple paths is one installed
         // product; distinct products sharing an id remain ambiguous.
-        let wanted = format!("{id:08X}");
-        // Of a 64-bit and a 32-bit copy (the bridge loads the second) only the ones that run
-        // natively are compared, so installing the bridge never moves a project to the 32-bit
-        // copy, nor makes a native copy ambiguous because a 32-bit one has another version.
-        let itself = natives(self.plugins().filter(|p| p.format() == "vst2" && p.id == wanted));
-        if let Some(first) = itself.first() {
-            let same_product = itself.iter().all(|other| {
-                other.name == first.name
-                    && other.vendor == first.vendor
-                    && other.version == first.version
-                    && other.features == first.features
-            });
-            if same_product {
-                return found(How::Itself, first);
-            }
+        if let Some(matched) = self.vst2_build(id, None) {
+            return Some(matched);
         }
         let exact = vst2_class_id(id, name);
         let derived = || self.vst3_plugins().filter(|p| derived_from(&p.id, id));
@@ -246,6 +358,29 @@ impl Catalog {
             Some(plugin) => Some(Match { plugin, how: How::Same }),
             None => self.match_name(name),
         }
+    }
+
+    /// The installed AUv2 for an Audio Unit device with component triple `id`, saved under
+    /// `name`. A unit is the same product by its triple; a name is the fallback, within AUv2
+    /// only.
+    pub fn match_au(&self, id: &str, name: &str) -> Option<Match<'_>> {
+        let v2 = || self.plugins().filter(|p| p.format() == "au" && !p.id.starts_with("au3:"));
+        if let Some(plugin) = native_first(v2().filter(|p| p.id.eq_ignore_ascii_case(id))) {
+            return Some(Match { plugin, how: How::Same });
+        }
+        native_first(v2().filter(|p| p.name.eq_ignore_ascii_case(name)))
+            .map(|plugin| Match { plugin, how: How::SameName })
+    }
+
+    /// The installed AUv3 for an Audio Unit device with id `id` (the component triple prefixed
+    /// `au3:`), saved under `name`.
+    pub fn match_au3(&self, id: &str, name: &str) -> Option<Match<'_>> {
+        let v3 = || self.plugins().filter(|p| p.format() == "au" && p.id.starts_with("au3:"));
+        if let Some(plugin) = native_first(v3().filter(|p| p.id.eq_ignore_ascii_case(id))) {
+            return Some(Match { plugin, how: How::Same });
+        }
+        native_first(v3().filter(|p| p.name.eq_ignore_ascii_case(name)))
+            .map(|plugin| Match { plugin, how: How::SameName })
     }
 
     /// A VST3 plug-in by name: the same product, or else its nearest newer version.

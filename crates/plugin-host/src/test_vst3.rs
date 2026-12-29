@@ -25,6 +25,10 @@
 //!
 //! `test:vst3-mix` is the same plug-in, except that its first output channel is the mean of the
 //! first two, so it shows whether its second input was filled.
+//! `test:vst3-mono` keeps a single channel on both buses when the host asks for stereo.
+//!
+//! `test:vst3-late` is the same plug-in, except that it has no parameters the first time it is
+//! asked for them, like one that makes them after it has loaded.
 
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
@@ -66,6 +70,7 @@ fn copy_text(text: &str, field: &mut [c_char]) {
 }
 
 struct Processor {
+    arrangement: SpeakerArrangement,
     gain: Arc<AtomicU32>,
     latency: AtomicU32,
     /// Whether the first output channel is the mean of the first two (`test:vst3-mix`).
@@ -195,14 +200,14 @@ impl IAudioProcessorTrait for Processor {
         _outputs: *mut SpeakerArrangement,
         _num_outs: i32,
     ) -> tresult {
-        kResultTrue
+        if self.arrangement == SpeakerArr::kMono { kResultFalse } else { kResultTrue }
     }
 
     unsafe fn getBusArrangement(&self, _dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
         // SAFETY: the host passes one value to fill.
         match (index, unsafe { arr.as_mut() }) {
             (0, Some(arr)) => {
-                *arr = SpeakerArr::kStereo;
+                *arr = self.arrangement;
                 kResultOk
             }
             _ => kInvalidArgument,
@@ -229,6 +234,11 @@ impl IAudioProcessorTrait for Processor {
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         // SAFETY: the host passes its process data for the call.
         let Some(data) = (unsafe { data.as_ref() }) else { return kInvalidArgument };
+        // Some plug-ins read the event list without asking whether there is one, and crash without
+        // it (#1916). This one refuses the block, so every test that plays it needs the list.
+        if data.inputEvents.is_null() {
+            return kInvalidArgument;
+        }
         if data.numInputs == 0 && data.numOutputs > 0 {
             if !data.inputs.is_null() || data.outputs.is_null() {
                 return kInvalidArgument;
@@ -336,6 +346,8 @@ struct Controller {
     latency: std::sync::atomic::AtomicU64,
     /// The host's component handler, which edits go through.
     handler: Arc<std::sync::Mutex<Option<ComPtr<IComponentHandler>>>>,
+    /// It has no parameters the next time it is asked for them (`test:vst3-late`).
+    late: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Controller {
@@ -345,6 +357,7 @@ impl Default for Controller {
             gain: std::sync::atomic::AtomicU64::default(),
             latency: std::sync::atomic::AtomicU64::new((f64::from(LATENCY) / f64::from(MAX_LATENCY)).to_bits()),
             handler: Arc::default(),
+            late: std::sync::atomic::AtomicBool::default(),
         }
     }
 }
@@ -394,7 +407,7 @@ impl IEditControllerTrait for Controller {
     }
 
     unsafe fn getParameterCount(&self) -> i32 {
-        2
+        if self.late.swap(false, Ordering::Relaxed) { 0 } else { 2 }
     }
 
     unsafe fn getParameterInfo(&self, index: i32, info: *mut ParameterInfo) -> tresult {
@@ -619,10 +632,13 @@ impl IPlugViewTrait for View {
 }
 
 struct Factory {
+    arrangement: SpeakerArrangement,
     /// Whether it makes `test:vst3-mix`'s processor.
     mix: bool,
     /// Whether it makes `test:vst3-gate`'s processor.
     gate: bool,
+    /// Whether it makes `test:vst3-late`'s controller.
+    late: bool,
 }
 
 impl Class for Factory {
@@ -662,13 +678,16 @@ impl IPluginFactoryTrait for Factory {
         let cid = unsafe { *(cid as *const TUID) };
         let object = match cid {
             PROCESSOR_CID => ComWrapper::new(Processor {
+                arrangement: self.arrangement,
                 gain: Arc::new(AtomicU32::new(0.5f32.to_bits())),
                 latency: AtomicU32::new(LATENCY),
                 mix: self.mix,
                 gate: self.gate,
             })
             .to_com_ptr::<FUnknown>(),
-            CONTROLLER_CID => ComWrapper::new(Controller::default()).to_com_ptr::<FUnknown>(),
+            CONTROLLER_CID => {
+                ComWrapper::new(Controller { late: self.late.into(), ..Controller::default() }).to_com_ptr::<FUnknown>()
+            }
             COMPATIBILITY_CID => ComWrapper::new(Compatibility).to_com_ptr::<FUnknown>(),
             _ => None,
         };
@@ -700,8 +719,9 @@ impl IPluginFactory2Trait for Factory {
     }
 }
 
-/// The factory, as a module's `GetPluginFactory` would give it; with `mix`, `test:vst3-mix`'s, with
-/// `gate`, `test:vst3-gate`'s.
-pub(crate) fn factory(mix: bool, gate: bool) -> Option<ComPtr<IPluginFactory>> {
-    ComWrapper::new(Factory { mix, gate }).to_com_ptr::<IPluginFactory>()
+/// The factory of the test plug-in `spec`, as a module's `GetPluginFactory` would give it.
+pub(crate) fn factory(spec: &str) -> Option<ComPtr<IPluginFactory>> {
+    let (mix, gate, late) = (spec == "test:vst3-mix", spec == "test:vst3-gate", spec == "test:vst3-late");
+    let arrangement = if spec == "test:vst3-mono" { SpeakerArr::kMono } else { SpeakerArr::kStereo };
+    ComWrapper::new(Factory { arrangement, mix, gate, late }).to_com_ptr::<IPluginFactory>()
 }

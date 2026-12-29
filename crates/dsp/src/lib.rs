@@ -4,8 +4,8 @@
 //! Signal-processing building blocks for Suhina's built-in effects and instruments (ADR 0004): gain
 //! conversions, the pan law, parameter smoothing, attack/release followers, filters, crossovers,
 //! LFO waveforms and tempo sync, waveshapers, oversampling, delay lines and allpasses, and a
-//! band spectrum for panels, fixed-point FM sine operators and lookup tables, and distinct
-//! linear ADSR and block-stepped time envelopes.
+//! band spectrum for panels, fixed-point FM sine operators and lookup tables, distinct
+//! linear ADSR and block-stepped time envelopes, damped modes and a mallet-struck bar.
 //!
 //! Nothing here depends on the engine, the model or a device: every block is plain state plus a
 //! per-sample or per-block `process`, so it can be tested on its own and reused by any device.
@@ -25,7 +25,9 @@
 
 pub mod analyser;
 pub mod band_dynamics;
+pub mod bar;
 pub mod biquad;
+pub mod continuation;
 pub mod convolver;
 pub mod crossover;
 pub mod dc;
@@ -36,18 +38,23 @@ pub mod first_order;
 pub mod fm;
 pub mod follower;
 pub mod gain;
+pub mod grain_hold;
 pub mod iir_oversample;
 pub mod lfo;
+pub mod measurement;
 pub mod modal;
 pub mod multimode;
+pub mod oscillator;
 pub mod oversample;
 pub mod pan;
+pub mod pitch;
 pub mod resampler;
 pub mod shape;
 pub mod smooth;
 pub mod spectral_dynamics;
 pub mod svf;
 pub mod sync;
+pub mod synth_filter;
 pub mod trim_delay;
 
 pub use analyser::Analyser;
@@ -83,6 +90,18 @@ pub(crate) fn usable_frequency(frequency: f64, sample_rate: f64) -> f64 {
 /// `sample_rate`, or 48 kHz when it is non-finite or below 1 kHz.
 pub(crate) fn usable_sample_rate(sample_rate: f64) -> f64 {
     if sample_rate.is_finite() && sample_rate >= 1_000.0 { sample_rate } else { 48_000.0 }
+}
+
+/// Highest rate filter coefficients are designed for: Suhina's devices run up to 384 kHz, and
+/// above that f64 cookbook terms like `1 - cos(w0)` cancel to zero. A higher finite rate uses
+/// the same 48 kHz fallback as an unusable one.
+pub(crate) const MAX_FILTER_SAMPLE_RATE: f64 = 384_000.0;
+
+/// A sample rate a filter formula can still resolve, or 48 kHz when the rate is unusable or
+/// above [`MAX_FILTER_SAMPLE_RATE`].
+pub(crate) fn filter_sample_rate(sample_rate: f64) -> f64 {
+    let rate = usable_sample_rate(sample_rate);
+    if rate > MAX_FILTER_SAMPLE_RATE { 48_000.0 } else { rate }
 }
 
 /// Filter state below this is set to zero, so a decaying tail never reaches subnormal numbers

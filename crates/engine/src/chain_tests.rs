@@ -909,6 +909,10 @@ fn a_missing_instrument_takes_the_notes_and_plays_nothing() {
     let mut hosted = Device::new("Synth", DeviceKind::Vst3 { id: "0123456789ABCDEF0123456789ABCDEF".into() });
     hosted.mark_external_instrument();
     assert_eq!(render(vec![hosted.clone(), device("utility", &[])]), 0.0);
+    // A Faust instrument the host cannot compile takes the notes silently too, after its MIDI effects.
+    let faust_instrument =
+        Device { instrument: true, ..Device::new("Synth", DeviceKind::Faust { path: "/none/synth.dsp".into() }) };
+    assert_eq!(render(vec![device("pitch", &[]), faust_instrument]), 0.0);
     // The same device without the mark is an unknown device, not an instrument: the notes sound.
     let unmarked = Device::new("Synth", DeviceKind::Vst3 { id: "0123456789ABCDEF0123456789ABCDEF".into() });
     assert!(render(vec![unmarked]) > 0.01);
@@ -981,6 +985,28 @@ fn a_compressor_keyed_by_a_muted_track_ducks_and_its_render_does_not_depend_on_b
     assert!((tail(&render(&empty, 512)) - tail(&plain)).abs() < 1e-5);
 }
 
+#[test]
+fn modal_profile_identity_changes_without_losing_sample_identity() {
+    use suhina_dsp::modal::profile::{ModalProfile, ProfileMode};
+    let mut stored = device("instrument", &[("model_revision", 2.0)]);
+    stored.set_sample_file("sample.wav");
+    let audio = crate::AudioPool::default();
+    let factory = suhina_device_registry::factory();
+    let identity = |stored: &Device| crate::chain::device_identity("instrument", stored, &audio, &*factory, None);
+    let before = identity(&stored);
+    let make =
+        |hz| ModalProfile::new(60, hz, &[ProfileMode { ratio: 1.0, magnitude: 1.0, decay_seconds: 1.0 }]).unwrap();
+    stored.set_instrument_modal_profile(&make(263.1).encode()).unwrap();
+    let first = identity(&stored);
+    assert_ne!(before, first);
+    assert_eq!(first, identity(&stored.clone()));
+    stored.set_instrument_modal_profile(&make(337.0).encode()).unwrap();
+    assert_ne!(first, identity(&stored));
+    let second = identity(&stored);
+    stored.set_sample_file("different.wav");
+    assert_ne!(second, identity(&stored));
+}
+
 /// A key switched off (`DeviceInput::enabled`) is not read: the compressor hears its own input, as
 /// without a key, and switched back on it ducks again.
 #[test]
@@ -1030,4 +1056,49 @@ fn a_watched_device_inside_a_group_holds_its_output() {
     assert!((output - input * 0.25).abs() < 0.02, "the ring heard the grouped device's gain, {output} against {input}");
     assert_ne!(crate::spectrum::device_key(&[0, 0, 0]), crate::spectrum::device_key(&[0, 1, 0]), "another branch");
     assert_ne!(crate::spectrum::device_key(&[0, 0, 0]), crate::spectrum::device_key(&[1, 0, 0]), "another group");
+}
+
+#[test]
+fn a_device_or_group_turned_off_and_on_while_playing_plays_again() {
+    // Notes every quarter beat for 16 beats, so the instrument has fresh notes after each edit.
+    let notes: Vec<Note> = (0..64).map(|i| note(f64::from(i) * 0.25, 0.2, 60)).collect();
+    let synth = device("fm-synth", &[]);
+    let group = |inner: Vec<Device>| {
+        Device::group("Group", DeviceGroup::with_branches(vec![Branch { devices: inner, ..Branch::new("B") }]))
+    };
+    type Edit = fn(&mut Project, bool);
+    let first: Edit = |p, on| p.channels[0].devices[0].enabled = on;
+    let inner: Edit = |p, on| {
+        if let DeviceKind::Group(g) = &mut p.channels[0].devices[0].kind {
+            g.branches[0].devices[0].enabled = on;
+        }
+    };
+    let second: Edit = |p, on| p.channels[0].devices[1].enabled = on;
+    for (name, devices, edit) in [
+        ("synth", vec![synth.clone()], first),
+        ("group of the synth", vec![group(vec![synth.clone()])], first),
+        ("synth in its group", vec![group(vec![synth.clone()])], inner),
+        ("effect", vec![synth.clone(), device("utility", &[])], second),
+        ("group of an effect", vec![synth.clone(), group(vec![device("utility", &[])])], second),
+    ] {
+        let p = project(notes.clone(), 16.0, devices);
+        let mut renderer = Renderer::build(
+            &p,
+            RenderInputs::from_audio(&crate::AudioPool::new(), suhina_device_registry::factory()),
+            SR,
+            RenderOptions::PLAYING,
+        )
+        .unwrap();
+        let mut controller = renderer.controller();
+        let before = peak(&left(&blocks(&mut renderer, 50, 480)));
+        assert!(before > 0.05, "{name}: plays first: {before}");
+        let mut off = p.clone();
+        edit(&mut off, false);
+        controller.update(&off).unwrap();
+        blocks(&mut renderer, 50, 480);
+        controller.update(&p).unwrap();
+        let after = left(&blocks(&mut renderer, 100, 480));
+        let after = peak(&after[24_000..]);
+        assert!(after > before * 0.5, "{name}: plays again after off and on: {before} then {after}");
+    }
 }

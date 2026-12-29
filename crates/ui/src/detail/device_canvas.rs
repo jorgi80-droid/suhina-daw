@@ -133,12 +133,35 @@ fn sample_channel_peaks(source: &suhina_engine::AudioData, range: (usize, usize)
     peaks
 }
 
-pub(crate) type SampleTarget = (Rect, TrackId, usize);
+/// A Sampler's waveform under the pointer while a sample is dragged, with the device's path on
+/// the track (a Sampler inside a group is named by the path, not its last step).
+pub(crate) type SampleTarget = (Rect, TrackId, Vec<usize>);
 pub(crate) fn sample_targets_id() -> egui::Id {
     egui::Id::unique("sampler-drop-targets")
 }
+
+/// A drum kit's pad under the pointer while a sample is dragged, with the group's path on the
+/// track and the pad's index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PadTarget {
+    pub rect: Rect,
+    pub track: TrackId,
+    /// The drum kit's index on the track: a nested kit's pads are filled from its Sampler panel.
+    pub device: usize,
+    pub pad: usize,
+}
+pub(crate) fn pad_targets_id() -> egui::Id {
+    egui::Id::unique("drum-pad-drop-targets")
+}
+#[cfg(test)]
 pub(crate) fn sample_source_id(track: TrackId, device: usize) -> egui::Id {
-    egui::Id::unique(("sampler-source", track.0, device))
+    sample_source_id_at(track, &[device])
+}
+
+/// The source id for a Sampler at its full path on the track, so a Sampler inside a drum kit
+/// or another group has a source of its own.
+pub(crate) fn sample_source_id_at(track: TrackId, path: &[usize]) -> egui::Id {
+    egui::Id::unique(("sampler-source", track.0, path))
 }
 
 fn keyboard_owner_id() -> egui::Id {
@@ -165,7 +188,7 @@ pub(crate) fn owns_keyboard(ctx: &egui::Context) -> bool {
         })
 }
 
-fn remember_keyboard_owner(response: &egui::Response) {
+pub(super) fn remember_keyboard_owner(response: &egui::Response) {
     let in_editor = response.ctx.data_mut(|data| {
         let collecting = data.get_temp::<bool>(keyboard_owner_id().with("collecting")).unwrap_or(false);
         if collecting {
@@ -304,6 +327,26 @@ fn clock(seconds: f64) -> String {
     if fraction == 0 { format!("{minutes}:{rest:02}") } else { format!("{minutes}:{rest:02}.{fraction:03}") }
 }
 
+/// The share of a canvas's background artwork under `bounds` (canvas units): its texture and the
+/// texture coordinates there, for a host widget that covers what is under it with the canvas's own
+/// surface. The background is the canvas's first control when that is one image over the whole
+/// canvas; `None` without one.
+fn canvas_ground(canvas: &DeviceUi, loaded: &Loaded, [x, y, w, h]: [f32; 4]) -> Option<(egui::TextureId, Rect)> {
+    let Some(Widget::Graphic { drawing }) = &canvas.controls.first()?.widget else { return None };
+    let [Draw::Image { asset, rect, uv, .. }] = drawing.as_slice() else { return None };
+    let [rx, ry, rw, rh] = rect.clone().map(|v| v.evaluate(&|_, _, _| 0.0));
+    let [width, height] = canvas.size;
+    if rx.abs() > 0.5 || ry.abs() > 0.5 || (rw - width).abs() > 0.5 || (rh - height).abs() > 0.5 {
+        return None;
+    }
+    let index = loaded.source.assets.iter().position(|a| a.id == *asset)?;
+    let texture = loaded.images.get(index)?.as_ref().ok()?;
+    let [u0, v0, u1, v1] = *uv;
+    let u = |at: f32| u0 + (u1 - u0) * at / width.max(1.0);
+    let v = |at: f32| v0 + (v1 - v0) * at / height.max(1.0);
+    Some((texture.id(), Rect::from_min_max(Pos2::new(u(x), v(y)), Pos2::new(u(x + w), v(y + h)))))
+}
+
 /// Plays a slice's note for a moment, as a click on the slice does.
 fn audition(ui: &egui::Ui, actions: &mut Vec<Action>, track: TrackId, key: u8) {
     let id = egui::Id::unique("sample-audition");
@@ -321,22 +364,29 @@ fn sample_waveform(
     bounds: Rect,
     parameters: &[GraphParameter],
     track: TrackId,
+    at: &crate::detail::detail_view::DeviceAt,
     device: usize,
+    path: &[usize],
     address: serde_json::Value,
     actions: &mut Vec<Action>,
     inline_recording: bool,
     style: Option<&crate::kit::element::Computed>,
+    inactive: Option<&str>,
 ) {
     let sample_marker_color = || color(styled_palette(widget_palette(), style).accent);
+    let targets = crate::detail::macro_map::of(ui.ctx(), track, at);
     let visible = bounds.intersect(ui.clip_rect());
     if visible.is_positive() {
         // MIDI can start a voice while the transport and read head are idle.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
+    let fallback = [device];
+    let path = if path.is_empty() { &fallback[..] } else { path };
+    let source_id = sample_source_id_at(track, path);
     ui.ctx().data_mut(|data| {
-        data.get_temp_mut_or_default::<Vec<SampleTarget>>(sample_targets_id()).push((visible, track, device))
+        data.get_temp_mut_or_default::<Vec<SampleTarget>>(sample_targets_id()).push((visible, track, path.to_vec()))
     });
-    let source = ui.ctx().data(|data| data.get_temp::<Arc<suhina_engine::AudioData>>(sample_source_id(track, device)));
+    let source = ui.ctx().data(|data| data.get_temp::<Arc<suhina_engine::AudioData>>(source_id));
     let painter = ui.painter_at(visible);
     let mut look = colors();
     let scoped = styled_palette(widget_palette(), style);
@@ -356,12 +406,19 @@ fn sample_waveform(
     };
     let value = |id: &str| parameters.iter().find(|p| p.id == id).map_or(0., |p| p.value) as f32;
     let edit_loop = value("mode") == 0. && value("playback") == 2.;
-    let active_start = f64::from(value(if edit_loop { "loop_start" } else { "start" }));
-    let active_end = f64::from(value(if edit_loop { "loop_end" } else { "end" }));
+    // Of a crossed pair the marker further right is the end (`docs/spec/sampler.md`).
+    let (first, second) = (
+        f64::from(value(if edit_loop { "loop_start" } else { "start" })),
+        f64::from(value(if edit_loop { "loop_end" } else { "end" })),
+    );
+    let (active_start, active_end) = (first.min(second), first.max(second));
+    let (source_start, source_end) = {
+        let (a, b) = (value("start"), value("end"));
+        (a.min(b), a.max(b))
+    };
     // Where a boundary can be moved to, kept off the edges: the values here are rounded to f32.
     let boundary_low = active_start + 1e-6;
     let boundary_high = (active_end - 1e-6).max(boundary_low);
-    let source_id = sample_source_id(track, device);
     let view_id = source_id.with("view");
     let old = ui.ctx().data(|d| d.get_temp::<(Option<Arc<suhina_engine::AudioData>>, SampleView)>(view_id));
     let mut view = old
@@ -753,11 +810,14 @@ fn sample_waveform(
     } else {
         egui::CursorIcon::Default
     };
-    response.on_hover_cursor(cursor).on_hover_text(if slicing {
-        "Drag down to zoom in, up to zoom out, sideways to move. Ctrl+wheel: zoom at pointer. Shift+wheel or middle drag: pan. Click a slice to play it. Right-click: fit or edit. Slice: double-click to add/remove a boundary; drag a line to move it. Alt bypasses snap."
-    } else {
-        "Drop a local sample. Drag down to zoom in, up to zoom out, sideways to move. Ctrl+wheel: zoom at pointer. Shift+wheel or middle drag: pan. Right-click: fit the view. Drag S/E to set source or loop boundaries."
-    });
+    response.on_hover_cursor(cursor).on_hover_text(inactive_tooltip(
+        if slicing {
+            "Drag down to zoom in, up to zoom out, sideways to move. Ctrl+wheel: zoom at pointer. Shift+wheel or middle drag: pan. Click a slice to play it. Right-click: fit or edit. Slice: double-click to add/remove a boundary; drag a line to move it. Alt bypasses snap."
+        } else {
+            "Drop a local sample. Drag down to zoom in, up to zoom out, sideways to move. Ctrl+wheel: zoom at pointer. Shift+wheel or middle drag: pan. Right-click: fit the view. Drag S/E to set source or loop boundaries."
+        },
+        inactive,
+    ));
     let pointer_down = ui.input(|i| i.pointer.primary_down());
     ui.ctx().data_mut(|d| {
         d.insert_temp(view_id, (source.clone(), view));
@@ -902,7 +962,7 @@ fn sample_waveform(
             for (i, peak) in peaks.iter().enumerate() {
                 let x = field.left() + i as f32 / 1024. * field.width();
                 let point = view.point(x, field);
-                let color = if point < f64::from(value("start")) || point > f64::from(value("end")) {
+                let color = if point < f64::from(source_start) || point > f64::from(source_end) {
                     look.text_primary.gamma_multiply(0.18)
                 } else {
                     look.accent
@@ -979,10 +1039,8 @@ fn sample_waveform(
             look.text_primary,
         );
     }
-    let positions = ui
-        .ctx()
-        .data(|d| d.get_temp::<[Option<f32>; 32]>(sample_source_id(track, device).with("position")))
-        .unwrap_or([None; 32]);
+    let positions =
+        ui.ctx().data(|d| d.get_temp::<[Option<f32>; 32]>(source_id.with("position"))).unwrap_or([None; 32]);
     for position in positions.into_iter().flatten() {
         let x = view.x(f64::from(position.clamp(0., 1.)), field);
         wave_painter.line_segment(
@@ -990,16 +1048,19 @@ fn sample_waveform(
             Stroke::new(1., look.text_primary),
         );
     }
+    let (start_id, end_id) = if edit_loop { ("loop_start", "loop_end") } else { ("start", "end") };
+    let crossed = value(start_id) > value(end_id);
+    // The left marker reads S and the right one E, also while one is dragged over the other.
     for (id, caption, offset) in [
-        (if edit_loop { "loop_start" } else { "start" }, "S", 0.),
-        (if edit_loop { "loop_end" } else { "end" }, "E", 0.),
+        (start_id, if crossed { "E" } else { "S" }, 0.),
+        (end_id, if crossed { "S" } else { "E" }, 0.),
         ("position", "G", 40.),
     ] {
         if id == "position" && value("mode") != 1. {
             continue;
         }
         let (origin, span) =
-            if id == "position" { (value("start"), (value("end") - value("start")).max(1e-6)) } else { (0., 1.) };
+            if id == "position" { (source_start, (source_end - source_start).max(1e-6)) } else { (0., 1.) };
         let x = view.x(f64::from(origin + value(id) * span), field);
         if x < field.left() || x > field.right() {
             continue;
@@ -1023,6 +1084,14 @@ fn sample_waveform(
             .interact(marker, ui.scope_id().with(("sample-marker", track.0, device, id)), egui::Sense::click_and_drag())
             .on_hover_text(format!("Drag {}", id.replace('_', " ")))
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if let Some(p) = parameters.iter().find(|p| p.id == id)
+            && let Some(targets) = &targets
+        {
+            crate::detail::macro_map::menu(&response, track, targets, &[(&p.id, &p.name)], actions);
+            if targets.mapping(&p.id).is_some() {
+                crate::detail::macro_map::mark(&painter, marker, crate::detail::device_canvas::colors().accent);
+            }
+        }
         if response.double_clicked() {
             if let Some(p) = parameters.iter().find(|p| p.id == id) {
                 actions.push(Action::new(
@@ -1033,7 +1102,28 @@ fn sample_waveform(
         } else if (response.dragged() || response.drag_stopped())
             && let Some(pos) = response.interact_pointer_pos()
         {
-            actions.push(Action::new("device.setParam", json!({"track": track.0, "device": address, "param": id, "value": ((snap(view.point(pos.x,field)) - f64::from(origin)) / f64::from(span)).clamp(0., 1.), "gesture": crate::interaction::commands::gesture(format_args!("param:{}:{address}:{id}", track.0))})));
+            let dropped = ((snap(view.point(pos.x, field)) - f64::from(origin)) / f64::from(span)).clamp(0., 1.);
+            let gesture = crate::interaction::commands::gesture(format_args!("param:{}:{address}:{id}", track.0));
+            actions.push(Action::new(
+                "device.setParam",
+                json!({"track": track.0, "device": address, "param": id, "value": dropped, "gesture": gesture}),
+            ));
+            // A drag that ends past the other marker swaps the pair in the same undo step, so the
+            // marker on the right is the end in the fields too.
+            if response.drag_stopped() && id != "position" {
+                let other = if id == start_id { end_id } else { start_id };
+                let other_value = f64::from(value(other));
+                let (start_value, end_value) =
+                    if id == start_id { (dropped, other_value) } else { (other_value, dropped) };
+                if start_value > end_value {
+                    for (param, value) in [(start_id, end_value), (end_id, start_value)] {
+                        actions.push(Action::new(
+                            "device.setParam",
+                            json!({"track": track.0, "device": address, "param": param, "value": value, "gesture": gesture}),
+                        ));
+                    }
+                }
+            }
         }
     }
     if inline_recording {
@@ -1041,25 +1131,30 @@ fn sample_waveform(
             ui,
             Rect::from_min_size(bounds.right_bottom() - Vec2::new(324., 24.), Vec2::new(316., 22.)),
             track,
-            device,
+            &address,
+            source_id,
             actions,
         );
     }
 }
-fn sample_recording(ui: &mut egui::Ui, bounds: Rect, track: TrackId, device: usize, actions: &mut Vec<Action>) {
-    let recording =
-        ui.ctx().data(|d| d.get_temp::<bool>(sample_source_id(track, device).with("recording"))).unwrap_or(false);
+fn sample_recording(
+    ui: &mut egui::Ui,
+    bounds: Rect,
+    track: TrackId,
+    address: &serde_json::Value,
+    source_id: egui::Id,
+    actions: &mut Vec<Action>,
+) {
+    let recording = ui.ctx().data(|d| d.get_temp::<bool>(source_id.with("recording"))).unwrap_or(false);
     let (input, channels, armed) = ui
         .ctx()
-        .data(|d| {
-            d.get_temp::<(suhina_engine::model::AudioInput, u16, bool)>(sample_source_id(track, device).with("input"))
-        })
+        .data(|d| d.get_temp::<(suhina_engine::model::AudioInput, u16, bool)>(source_id.with("input")))
         .unwrap_or_default();
     let record_x = bounds.right() - if recording { 152. } else { 78. };
     let menu = Rect::from_min_size(Pos2::new(record_x - 164., bounds.top()), Vec2::new(160., bounds.height()));
     // A dropdown, as the toolbars' are: its words the input, its menu the input's choices.
     let text = format!("Input: {}", crate::interaction::menus::audio_input_text(&input));
-    let id = sample_source_id(track, device).with("input-menu");
+    let id = source_id.with("input-menu");
     let response = crate::kit::widgets::button_area(ui, menu, id, &text);
     // Its ink is picked against the device panel's surface it sits on.
     let surface = crate::kit::style_class::surface_or(colors().panel_background);
@@ -1081,7 +1176,7 @@ fn sample_recording(ui: &mut egui::Ui, bounds: Rect, track: TrackId, device: usi
         // The kit's button, lit (its primary look) while recording; the record dot sits left of
         // its words.
         let words = if on { format!("   {text}") } else { text.to_owned() };
-        let id = sample_source_id(track, device).with(("record-button", on));
+        let id = source_id.with(("record-button", on));
         let response = crate::kit::widgets::button_with_id(ui, ui.painter(), button, id, &words, text, on && recording);
         if on {
             ui.painter().circle_filled(
@@ -1091,7 +1186,7 @@ fn sample_recording(ui: &mut egui::Ui, bounds: Rect, track: TrackId, device: usi
             );
         }
         if response.clicked() {
-            actions.push(Action::new("device.recordSample", json!({"track": track.0, "device": device, "on": on})));
+            actions.push(Action::new("device.recordSample", json!({"track": track.0, "device": address, "on": on})));
         }
     }
 }
@@ -1128,23 +1223,32 @@ impl EnvelopePlot {
     }
 }
 
+/// An envelope's points, each dragging the parameters it stands for, on the device at `at` on
+/// `track`, inside a device group too; a right-click on a point maps or unmaps them (`macro_map`).
+#[allow(clippy::too_many_arguments)] // the control, where it is drawn and what dispatches for it
 fn envelope(
     ui: &mut egui::Ui,
     bounds: Rect,
     control: &CustomControl,
     parameters: &[GraphParameter],
-    target: (TrackId, usize),
+    (track, at): (TrackId, &crate::detail::detail_view::DeviceAt),
     actions: &mut Vec<Action>,
     style: Option<&crate::kit::element::Computed>,
+    inactive: Option<&str>,
 ) {
+    let targets = crate::detail::macro_map::of(ui.ctx(), track, at);
     let Some(Widget::Envelope { attack, decay, level, release }) = &control.widget else { return };
     let find = |id: &str| parameters.iter().find(|p| p.id == id);
     let (Some(a), Some(d), Some(l)) = (find(attack), find(decay), find(level)) else { return };
     let r = release.as_deref().and_then(find);
     let adsr = r.is_some();
-    let values = [a.value, d.value, normalized(l, false), r.map_or(0., |p| p.value)];
+    // The drawn graph follows live effective values, while drag edits stay anchored to the
+    // stored base values so dragging never writes a modulated effective value back as a base.
+    let base_values = [a.value, d.value, normalized(l, false), r.map_or(0., |p| p.value)];
+    let live_level = live_value(l);
+    let live_values = [live_value(a), live_value(d), normalized_value(l, live_level, false), r.map_or(0., live_value)];
     let max_time = (a.max + d.max + r.map_or(0., |p| p.max)).max(0.01);
-    let plot = EnvelopePlot::new(bounds, values, max_time, adsr);
+    let plot = EnvelopePlot::new(bounds, live_values, max_time, adsr);
     let mut palette = colors();
     let scoped = styled_palette(widget_palette(), style);
     palette.accent = color(scoped.accent);
@@ -1164,7 +1268,7 @@ fn envelope(
             .min_by(|i, j| plot.points[*i].distance_sq(pos).total_cmp(&plot.points[*j].distance_sq(pos)))
     });
     for index in 1..count {
-        let id = ui.scope_id().with(("sd-envelope", target.0.0, target.1, &control.id, index));
+        let id = ui.scope_id().with(("sd-envelope", track.0, &at.0, &control.id, index));
         let state_id = id.with("press");
         let state = ui.ctx().data(|data| data.get_temp::<([f64; 4], [f64; 4])>(state_id));
         let sense = if nearest == Some(index) || state.is_some() {
@@ -1186,12 +1290,20 @@ fn envelope(
             .join(" + ");
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &caption));
         let response = response
-            .on_hover_text(format!("{caption}: drag point; Shift for precision; double-click resets"))
+            .on_hover_text(inactive_tooltip(
+                &format!("{caption}: drag point; Shift for precision; double-click resets"),
+                inactive,
+            ))
             .on_hover_cursor(egui::CursorIcon::Grab);
+        if let Some(targets) = &targets {
+            let bound: Vec<(&str, &str)> =
+                [time_param, level_param].into_iter().flatten().map(|p| (p.id.as_str(), p.name.as_str())).collect();
+            crate::detail::macro_map::menu(&response, track, targets, &bound, actions);
+        }
         if response.is_pointer_button_down_on() {
             response.request_focus();
             if state.is_none() {
-                ui.ctx().data_mut(|data| data.insert_temp(state_id, (values, values)));
+                ui.ctx().data_mut(|data| data.insert_temp(state_id, (base_values, base_values)));
             }
         }
         let focused = response.has_focus();
@@ -1209,7 +1321,7 @@ fn envelope(
                 if i.modifiers.shift { 0.1 } else { 1. },
             )
         });
-        let (start, mut next) = state.unwrap_or((values, values));
+        let (start, mut next) = state.unwrap_or((base_values, base_values));
         if response.dragged() {
             let initial = EnvelopePlot::new(bounds, start, max_time, adsr);
             let delta = response.total_drag_delta().unwrap_or_default() * fine;
@@ -1252,7 +1364,7 @@ fn envelope(
                 ));
             }
             for (p, value) in edits {
-                actions.push(Action::new("device.setParam", json!({"track":target.0.0,"device":target.1,"param":p.id,"value":if response.double_clicked() { p.default } else { value },"gesture":format!("{}_{}",control.id,index)})));
+                actions.push(Action::new("device.setParam", json!({"track":track.0,"device":at.value(),"param":p.id,"value":if response.double_clicked() { p.default } else { value },"gesture":format!("envelope:{}:{}:{}_{}", track.0, at.value(), control.id, index)})));
             }
         }
         if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
@@ -1266,6 +1378,427 @@ fn envelope(
             Stroke::new(0.75, palette.panel_background),
         );
     }
+}
+
+/// Draws a theme-aware dark scope surface and returns its inner field.
+fn scope_surface(
+    painter: &egui::Painter,
+    bounds: Rect,
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) -> Option<Rect> {
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return None;
+    }
+    let palette = styled_palette(widget_palette(), style);
+    painter.rect_filled(bounds, 3.0, tokens.color([3, 0, 1, 255]));
+    painter.rect_stroke(bounds, 3.0, Stroke::new(1.0, color(palette.border)), egui::StrokeKind::Inside);
+    let field = bounds.shrink(3.0);
+    (field.width() > 1.0 && field.height() > 1.0).then_some(field)
+}
+
+/// The value a live graph or scope should draw for `parameter`: the effective modulated value
+/// when the engine publishes one, else its base or automated value. Editable controls keep using
+/// `GraphParameter::value`, so their base markers and readouts stay anchored while graphs move.
+pub(super) fn live_value(parameter: &GraphParameter) -> f64 {
+    parameter.modulation.filter(|m| m.effective.is_finite()).map_or(parameter.value, |m| m.effective)
+}
+
+fn oscillator_waveform(p: &GraphParameter) -> suhina_dsp::oscillator::Waveform {
+    use suhina_dsp::oscillator::Waveform;
+    let index = live_value(p).round().max(0.0) as usize;
+    let by_name = p.ui.options.get(index).and_then(|label| {
+        Some(match label.to_ascii_lowercase().as_str() {
+            "sine" => Waveform::Sine,
+            "triangle" => Waveform::Triangle,
+            "shark tooth" => Waveform::SharkTooth,
+            "saturated" => Waveform::Saturated,
+            "saw" => Waveform::Saw,
+            "pulse" => Waveform::Pulse,
+            "rectangle" => Waveform::Rectangle,
+            _ => return None,
+        })
+    });
+    by_name.unwrap_or_else(|| {
+        if p.max >= 6.0 {
+            Waveform::osc1(index).unwrap_or(Waveform::Sine)
+        } else {
+            Waveform::osc2(index).unwrap_or(Waveform::Sine)
+        }
+    })
+}
+
+fn scope_parameter<'a>(parameters: &'a [GraphParameter], id: &str) -> Option<&'a GraphParameter> {
+    parameters.iter().find(|p| p.id == id)
+}
+
+/// Two cycles of an oscillator waveform for a scope. `dt` is zero (the ideal edge) because
+/// PolyBLEP's edge samples sit halfway between the two levels and a plotted line renders them as
+/// a one-sample spike at every discontinuity.
+fn oscillator_preview(waveform: suhina_dsp::oscillator::Waveform, shape: f64, samples: usize) -> Vec<f64> {
+    let cycles = 2.0;
+    let samples = samples.max(1);
+    (0..=samples)
+        .map(|i| {
+            let t = i as f64 / samples as f64;
+            suhina_dsp::oscillator::sample(waveform, t * cycles, shape, 0.0)
+        })
+        .collect()
+}
+
+fn oscillator_scope(
+    painter: &egui::Painter,
+    bounds: Rect,
+    wave: &str,
+    shape: Option<&str>,
+    parameters: &[GraphParameter],
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) {
+    let Some(field) = scope_surface(painter, bounds, tokens, style) else { return };
+    let Some(wave) = scope_parameter(parameters, wave) else { return };
+    let waveform = oscillator_waveform(wave);
+    let shape_value =
+        shape.and_then(|id| scope_parameter(parameters, id)).map_or(0.0, |p| live_value(p).clamp(0.0, 1.0));
+    let mid = field.center().y;
+    painter.line_segment(
+        [Pos2::new(field.left(), mid), Pos2::new(field.right(), mid)],
+        Stroke::new(1.0, color([3, 1, 4, 80])),
+    );
+    let values = oscillator_preview(waveform, shape_value, 160);
+    let amplitude = field.height() * 0.42;
+    let points: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let t = i as f32 / (values.len() - 1) as f32;
+            Pos2::new(field.left() + t * field.width(), mid - *value as f32 * amplitude)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.6, tokens.color([3, 0, 2, 240]))));
+}
+
+fn mix_gain(db: f64) -> f64 {
+    let db = if db.is_finite() { db.clamp(-80.0, 12.0) } else { -80.0 };
+    10f64.powf(db / 20.0)
+}
+
+/// Deterministic white noise for a mix scope sample, in -1..=1.
+fn mix_noise_sample(index: usize) -> f64 {
+    let mut x = (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0xD1B5_4A32_D192_ED03);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+}
+
+/// The summed oscillator mix sampled over two cycles of the first source, clamped to -1..=1.
+fn oscillator_mix_preview(
+    sources: &[OscillatorMixSource],
+    noise: Option<&NoiseMixSource>,
+    parameters: &[GraphParameter],
+    samples: usize,
+) -> Vec<f64> {
+    let cycles = 2.0;
+    let samples = samples.max(1);
+    let enabled = |id: &Option<String>| {
+        id.as_deref().and_then(|id| scope_parameter(parameters, id)).is_none_or(|p| live_value(p) >= 0.5)
+    };
+    let pitch = |source: &OscillatorMixSource| {
+        let octave = source.octave.as_deref().and_then(|id| scope_parameter(parameters, id)).map_or(0.0, live_value);
+        let detune = source.detune.as_deref().and_then(|id| scope_parameter(parameters, id)).map_or(0.0, live_value);
+        octave + detune / 12.0
+    };
+    let reference = sources.first().map(pitch).unwrap_or(0.0);
+    let active: Vec<_> = sources
+        .iter()
+        .filter_map(|source| {
+            if !enabled(&source.enabled) {
+                return None;
+            }
+            let wave = oscillator_waveform(scope_parameter(parameters, &source.wave)?);
+            let shape = source
+                .shape
+                .as_deref()
+                .and_then(|id| scope_parameter(parameters, id))
+                .map_or(0.0, |p| live_value(p).clamp(0.0, 1.0));
+            let gain = scope_parameter(parameters, &source.gain).map_or(0.0, |p| mix_gain(live_value(p)));
+            let ratio = 2f64.powf(pitch(source) - reference);
+            Some((wave, shape, gain, ratio))
+        })
+        .collect();
+    let noise_gain = noise.filter(|noise| enabled(&noise.enabled)).and_then(|noise| {
+        let gain = scope_parameter(parameters, &noise.gain).map_or(0.0, |p| mix_gain(live_value(p)));
+        (gain > 0.0).then_some(gain)
+    });
+    (0..=samples)
+        .map(|i| {
+            let t = i as f64 / samples as f64;
+            let mut sum = 0.0;
+            for &(waveform, shape, gain, ratio) in &active {
+                sum += gain * suhina_dsp::oscillator::sample(waveform, t * cycles * ratio, shape, 0.0);
+            }
+            if let Some(gain) = noise_gain {
+                sum += gain * mix_noise_sample(i);
+            }
+            sum.clamp(-1.0, 1.0)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oscillator_mix_scope(
+    painter: &egui::Painter,
+    bounds: Rect,
+    sources: &[OscillatorMixSource],
+    noise: Option<&NoiseMixSource>,
+    parameters: &[GraphParameter],
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) {
+    let Some(field) = scope_surface(painter, bounds, tokens, style) else { return };
+    let mid = field.center().y;
+    painter.line_segment(
+        [Pos2::new(field.left(), mid), Pos2::new(field.right(), mid)],
+        Stroke::new(1.0, color([3, 1, 4, 80])),
+    );
+    let values = oscillator_mix_preview(sources, noise, parameters, 160);
+    let amplitude = field.height() * 0.42;
+    let points: Vec<Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let t = i as f32 / (values.len() - 1) as f32;
+            Pos2::new(field.left() + t * field.width(), mid - *value as f32 * amplitude)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.6, tokens.color([3, 0, 2, 240]))));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modulation_scope(
+    painter: &egui::Painter,
+    bounds: Rect,
+    shape: &str,
+    amount: Option<&str>,
+    enabled: Option<&str>,
+    parameters: &[GraphParameter],
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) {
+    let Some(field) = scope_surface(painter, bounds, tokens, style) else { return };
+    let Some(shape_param) = scope_parameter(parameters, shape) else { return };
+    let index = live_value(shape_param).round().max(0.0) as usize;
+    let wave = suhina_dsp::lfo::ModShape::from_index(index).unwrap_or(suhina_dsp::lfo::ModShape::Sine);
+    let on = enabled.and_then(|id| scope_parameter(parameters, id)).is_none_or(|p| live_value(p) >= 0.5);
+    let level = if on {
+        amount.and_then(|id| scope_parameter(parameters, id)).map_or(1.0, |p| live_value(p).clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let mid = field.center().y;
+    painter.line_segment(
+        [Pos2::new(field.left(), mid), Pos2::new(field.right(), mid)],
+        Stroke::new(1.0, color([3, 1, 4, 80])),
+    );
+    let samples = 160;
+    let cycles = if wave.is_one_shot() { 1.0 } else { 2.0 };
+    let amplitude = field.height() * 0.44;
+    let points: Vec<Pos2> = (0..=samples)
+        .map(|i| {
+            let t = i as f64 / samples as f64;
+            let value = suhina_dsp::lfo::mod_wave(wave, t * cycles, 7) * level;
+            Pos2::new(field.left() + (t as f32) * field.width(), mid - value as f32 * amplitude)
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.6, tokens.color([3, 0, 3, 240]))));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_scope(
+    painter: &egui::Painter,
+    bounds: Rect,
+    mode: &str,
+    cutoff: &str,
+    resonance: Option<&str>,
+    parameters: &[GraphParameter],
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) {
+    let Some(field) = scope_surface(painter, bounds, tokens, style) else { return };
+    let Some(mode) = scope_parameter(parameters, mode) else { return };
+    let Some(cutoff) = scope_parameter(parameters, cutoff) else { return };
+    let kind = suhina_dsp::synth_filter::FilterKind::from_index(live_value(mode).round().max(0.0) as usize)
+        .unwrap_or(suhina_dsp::synth_filter::FilterKind::LowPass);
+    let cutoff_hz = live_value(cutoff).clamp(20.0, 20_000.0);
+    let resonance = resonance.and_then(|id| scope_parameter(parameters, id)).map_or(0.0, live_value);
+    let grid = color([3, 1, 4, 60]);
+    for hz in [50.0f64, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0] {
+        let t = ((hz / 20.0).ln() / (20_000.0f64 / 20.0).ln()) as f32;
+        let x = field.left() + t * field.width();
+        painter.vline(x, field.y_range(), Stroke::new(0.7, grid));
+    }
+    let zero_db = filter_scope_y(field, 0.0);
+    painter.hline(field.x_range(), zero_db, Stroke::new(0.8, grid));
+    let cutoff_share = ((cutoff_hz.max(20.0).ln() - 20.0f64.ln()) / (20_000.0f64.ln() - 20.0f64.ln())) as f32;
+    let cutoff_x = field.left() + cutoff_share.clamp(0.0, 1.0) * field.width();
+    painter.vline(cutoff_x, field.y_range(), Stroke::new(0.8, color([3, 1, 4, 110])));
+    let points = filter_scope_points(kind, cutoff_hz, resonance, field, 128);
+    let curve = painter.with_clip_rect(field.intersect(painter.clip_rect()));
+    curve.add(egui::Shape::line(points, Stroke::new(1.6, tokens.color([3, 0, 5, 240]))));
+}
+
+/// Vertical position in the filter response plot for gain `db`, without clamping: curves past the
+/// top or bottom leave the plot and are clipped there rather than flat-lining on its edge.
+fn filter_scope_y(field: Rect, db: f64) -> f32 {
+    let (max_db, min_db) = (18.0f64, -48.0f64);
+    let share = ((max_db - db) / (max_db - min_db)) as f32;
+    field.top() + share * field.height()
+}
+
+/// The filter response curve over 20 Hz to 20 kHz at `samples` intervals, in plot pixels.
+fn filter_scope_points(
+    kind: suhina_dsp::synth_filter::FilterKind,
+    cutoff_hz: f64,
+    resonance: f64,
+    field: Rect,
+    samples: usize,
+) -> Vec<Pos2> {
+    (0..=samples)
+        .map(|i| {
+            let t = i as f64 / samples as f64;
+            let hz = 20.0 * (20_000.0f64 / 20.0).powf(t);
+            let magnitude =
+                suhina_dsp::synth_filter::response_magnitude(kind, cutoff_hz, resonance, 48_000.0, hz).max(1e-6);
+            let db = 20.0 * magnitude.log10();
+            Pos2::new(field.left() + (t as f32) * field.width(), filter_scope_y(field, db))
+        })
+        .collect()
+}
+
+/// The Tilt and Hold values for a pointer position over a cycling-envelope scope.
+fn cycling_values(tilt: &GraphParameter, hold: &GraphParameter, bounds: Rect, pointer: Pos2) -> (f64, f64) {
+    let nx = f64::from(((pointer.x - bounds.left()) / bounds.width().max(1.0)).clamp(0.0, 1.0));
+    let ny = f64::from((1.0 - (pointer.y - bounds.top()) / bounds.height().max(1.0)).clamp(0.0, 1.0));
+    (tilt.min + nx * (tilt.max - tilt.min), hold.min + ny * (hold.max - hold.min))
+}
+
+/// The Tilt and Hold values for a pointer drag from `press` over a cycling-envelope scope,
+/// starting from the `start` base values: a modulated axis moves by the pointer's travel from its
+/// base share, so pressing the live curve never snaps the base to the effective value. An
+/// unmodulated axis follows the pointer position as before.
+fn cycling_values_anchored(
+    tilt: &GraphParameter,
+    hold: &GraphParameter,
+    bounds: Rect,
+    pointer: Pos2,
+    press: Pos2,
+    start: (f64, f64),
+) -> (f64, f64) {
+    let (absolute_tilt, absolute_hold) = cycling_values(tilt, hold, bounds, pointer);
+    let dx = f64::from((pointer.x - press.x) / bounds.width().max(1.0));
+    let dy = -f64::from((pointer.y - press.y) / bounds.height().max(1.0));
+    let modulated = |p: &GraphParameter| p.modulation.is_some_and(|m| m.effective.is_finite());
+    let tilt_value =
+        if modulated(tilt) { (start.0 + dx * (tilt.max - tilt.min)).clamp(tilt.min, tilt.max) } else { absolute_tilt };
+    let hold_value =
+        if modulated(hold) { (start.1 + dy * (hold.max - hold.min)).clamp(hold.min, hold.max) } else { absolute_hold };
+    (tilt_value, hold_value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cycling_scope(
+    ui: &mut egui::Ui,
+    bounds: Rect,
+    control: &CustomControl,
+    tilt_id: &str,
+    hold_id: &str,
+    parameters: &[GraphParameter],
+    track: TrackId,
+    at: &crate::detail::detail_view::DeviceAt,
+    actions: &mut Vec<Action>,
+    tokens: &Tokens,
+    style: Option<&crate::kit::element::Computed>,
+) -> Option<egui::Response> {
+    let (Some(tilt), Some(hold)) = (scope_parameter(parameters, tilt_id), scope_parameter(parameters, hold_id)) else {
+        return None;
+    };
+    let response = ui.interact(
+        bounds,
+        ui.scope_id().with(("sd-cycling", track.0, &at.0, &control.id)),
+        egui::Sense::click_and_drag(),
+    );
+    let response = if control.tooltip.is_empty() {
+        response.on_hover_text("Horizontal: Tilt; vertical: Hold; double-click resets")
+    } else {
+        response.on_hover_text(format!("{}; double-click resets", control.tooltip))
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, &control.name));
+    let painter = ui.painter_at(bounds.intersect(ui.clip_rect()));
+    if let Some(field) = scope_surface(&painter, bounds, tokens, style) {
+        let samples = 160;
+        let live_tilt = live_value(tilt).clamp(0.0, 1.0);
+        let live_hold = live_value(hold).clamp(0.0, 1.0);
+        let points: Vec<Pos2> = (0..=samples)
+            .map(|i| {
+                let t = i as f64 / samples as f64;
+                let value = suhina_dsp::envelope::cycling(live_tilt, live_hold, t) as f32;
+                Pos2::new(
+                    field.left() + (i as f32 / samples as f32) * field.width(),
+                    field.bottom() - value * field.height(),
+                )
+            })
+            .collect();
+        painter.line_segment(
+            [Pos2::new(field.left(), field.bottom()), Pos2::new(field.right(), field.bottom())],
+            Stroke::new(1.0, color([3, 1, 4, 80])),
+        );
+        painter.add(egui::Shape::line(points, Stroke::new(1.6, tokens.color([3, 0, 4, 240]))));
+    }
+    let gesture = crate::interaction::commands::gesture(format_args!("{}_cycling", control.id));
+    let mut send = |param: &GraphParameter, value: f64| {
+        actions.push(Action::new(
+            "device.setParam",
+            json!({
+                "track": track.0, "device": at.value(), "param": param.id, "value": value,
+                "gesture": gesture.clone()
+            }),
+        ));
+    };
+    let start_id = response.id.with("cycling-start");
+    if response.drag_started() {
+        ui.data_mut(|data| data.insert_temp(start_id, (tilt.value, hold.value)));
+    } else if !ui.input(|i| i.pointer.primary_down()) {
+        ui.data_mut(|data| data.remove::<(f64, f64)>(start_id));
+    }
+    let start = ui.data(|data| data.get_temp::<(f64, f64)>(start_id)).unwrap_or((tilt.value, hold.value));
+    let modulated = tilt.modulation.is_some_and(|m| m.effective.is_finite())
+        || hold.modulation.is_some_and(|m| m.effective.is_finite());
+    if response.double_clicked() {
+        send(tilt, tilt.default);
+        send(hold, hold.default);
+    } else if (response.clicked() || response.dragged())
+        && let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
+    {
+        let (tilt_value, hold_value) = if modulated {
+            let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+            cycling_values_anchored(tilt, hold, bounds, pointer, press, start)
+        } else {
+            cycling_values(tilt, hold, bounds, pointer)
+        };
+        if (tilt_value - tilt.value).abs() > 1e-12 || (response.clicked() && !modulated) {
+            send(tilt, tilt_value);
+        }
+        if (hold_value - hold.value).abs() > 1e-12 || (response.clicked() && !modulated) {
+            send(hold, hold_value);
+        }
+    }
+    if response.clicked() || response.dragged() {
+        response.request_focus();
+    }
+    Some(response)
 }
 
 fn rgba(color: egui::Color32) -> [u8; 4] {
@@ -1468,9 +2001,21 @@ impl<'a> Values<'a> {
 
     /// What an expression reads for `id`.
     fn read(&self, id: &str, norm: bool, log: bool) -> f64 {
+        self.read_with(id, norm, log, false)
+    }
+
+    /// What a live display or graph expression reads for `id`: its effective modulated value
+    /// when the engine publishes one, else its base or automated value.
+    fn read_live(&self, id: &str, norm: bool, log: bool) -> f64 {
+        self.read_with(id, norm, log, true)
+    }
+
+    fn read_with(&self, id: &str, norm: bool, log: bool, live: bool) -> f64 {
         match self.get(id) {
-            Some(p) if norm => normalized(p, log),
-            Some(p) => p.value,
+            Some(p) => {
+                let value = if live { live_value(p) } else { p.value };
+                if norm { normalized_value(p, value, log) } else { value }
+            }
             None if id == suhina_device_sdk::ui::TIME_ID => self.time,
             None => 0.0,
         }
@@ -1486,11 +2031,22 @@ struct HandleAxis<'a> {
 }
 
 impl HandleAxis<'_> {
-    /// How far along its travel the value is. A negative drag scale runs the travel the other way
-    /// (a rate: further along is slower).
+    /// How far along its travel the stored base value is. A negative drag scale runs the travel
+    /// the other way (a rate: further along is slower).
     fn share(self) -> f64 {
         let share = normalized(self.parameter, self.logarithmic);
         if self.drag_scale < 0.0 { 1.0 - share } else { share }
+    }
+
+    /// How far along its travel the live effective value is, for drawing and hit testing.
+    fn live_share(self) -> f64 {
+        let share = normalized_value(self.parameter, live_value(self.parameter), self.logarithmic);
+        if self.drag_scale < 0.0 { 1.0 - share } else { share }
+    }
+
+    /// Whether LFO modulation currently gives this axis a live effective value to draw.
+    fn modulated(self) -> bool {
+        self.parameter.modulation.is_some_and(|m| m.effective.is_finite())
     }
 
     /// The value at `share` of its travel.
@@ -1527,7 +2083,7 @@ fn handle(
     parameters: &[GraphParameter],
     (track, at): (TrackId, &crate::detail::detail_view::DeviceAt),
     actions: &mut Vec<Action>,
-) {
+) -> Option<egui::Response> {
     let HandleStyle { color: line_color, span, offset, dot, relative, hollow } = style;
     /// How far from its line or dot a handle is grabbed, in points.
     const GRAB: f32 = 7.0;
@@ -1540,8 +2096,14 @@ fn handle(
     let (x_axis, y_axis) = (axis(control.x.as_ref()), axis(control.y.as_ref()));
     let x_axis = x_axis.map(|(logarithmic, drag_scale, parameter)| HandleAxis { logarithmic, drag_scale, parameter });
     let y_axis = y_axis.map(|(logarithmic, drag_scale, parameter)| HandleAxis { logarithmic, drag_scale, parameter });
+    // The handle's position and line follow live effective values, including the offset and
+    // span expressions that place a point on a moving graph, while its drag edits stay anchored
+    // to the stored base values.
     let lookup = |id: &str, norm: bool, log: bool| {
-        parameters.iter().find(|p| p.id == id).map_or(0.0, |p| if norm { normalized(p, log) } else { p.value })
+        parameters.iter().find(|p| p.id == id).map_or(0.0, |p| {
+            let value = live_value(p);
+            if norm { normalized_value(p, value, log) } else { value }
+        })
     };
     let bounds = offset.map_or(bounds, |by| {
         let by = by.evaluate(&lookup);
@@ -1550,8 +2112,8 @@ fn handle(
     let across = |origin: f32, scale: f32, whole: (f32, f32)| {
         span.map_or(whole, |[a, b]| (origin + a.evaluate(&lookup) * scale, origin + b.evaluate(&lookup) * scale))
     };
-    let at_x = x_axis.map(|a| bounds.left() + a.share() as f32 * bounds.width());
-    let at_y = y_axis.map(|a| bounds.bottom() - a.share() as f32 * bounds.height());
+    let at_x = x_axis.map(|a| bounds.left() + a.live_share() as f32 * bounds.width());
+    let at_y = y_axis.map(|a| bounds.bottom() - a.live_share() as f32 * bounds.height());
     // What is drawn and grabbed: a point at both values, or a line across the other axis.
     let (line, center, grab) = match (at_x, at_y) {
         (Some(x), Some(y)) => {
@@ -1568,10 +2130,10 @@ fn handle(
             let grab = Rect::from_min_max(Pos2::new(from, y - GRAB), Pos2::new(to, y + GRAB));
             (Some([Pos2::new(from, y), Pos2::new(to, y)]), Pos2::new((from + to) / 2.0, y), grab)
         }
-        (None, None) => return,
+        (None, None) => return None,
     };
     if !grab.is_positive() {
-        return;
+        return None;
     }
     let id = ui.scope_id().with(("sd-handle", track.0, at.value().to_string(), &control.id));
     let cursor = match (x_axis.is_some(), y_axis.is_some()) {
@@ -1626,30 +2188,59 @@ fn handle(
         (0.0, 0.0)
     };
     let pointer = (response.dragged() || response.drag_stopped()).then(|| response.interact_pointer_pos()).flatten();
+    // The release frame has no drag left to measure: it keeps the last frame's, or the value
+    // would fall back to where the drag began.
+    let moved_id = id.with("drag-moved");
+    let moved = match response.total_drag_delta() {
+        Some(moved) => {
+            ui.data_mut(|d| d.insert_temp(moved_id, moved));
+            moved
+        }
+        None => ui.data(|d| d.get_temp::<Vec2>(moved_id)).unwrap_or_default(),
+    };
+    let absolute_start_id = id.with("absolute-start");
+    if !relative && response.drag_started() {
+        let start = (x_axis.map_or(0.0, |a| a.share() as f32), y_axis.map_or(0.0, |a| a.share() as f32));
+        ui.data_mut(|d| d.insert_temp(absolute_start_id, start));
+    }
     let (along_x, along_y) = if relative {
-        // From where the value stood when the drag began, by how far the pointer has moved since.
+        // From where the base value stood when the drag began, by how far the pointer has moved
+        // since.
         let start_id = id.with("relative-start");
         if response.drag_started() {
             let start = (x_axis.map_or(0.0, |a| a.share() as f32), y_axis.map_or(0.0, |a| a.share() as f32));
             ui.data_mut(|d| d.insert_temp(start_id, start));
         }
         let start = ui.data(|d| d.get_temp::<(f32, f32)>(start_id));
-        // The release frame has no drag left to measure: it keeps the last frame's, or the value
-        // would fall back to where the drag began.
-        let moved_id = id.with("relative-moved");
-        let moved = match response.total_drag_delta() {
-            Some(moved) => {
-                ui.data_mut(|d| d.insert_temp(moved_id, moved));
-                moved
-            }
-            None => ui.data(|d| d.get_temp::<Vec2>(moved_id)).unwrap_or_default(),
-        };
         let moving = pointer.and(start);
-        (moving.map(|(x, _)| x + moved.x / bounds.width()), moving.map(|(_, y)| y - moved.y / bounds.height()))
-    } else {
         (
-            pointer.map(|pos| (pos.x - bounds.left()) / bounds.width()),
-            pointer.map(|pos| (bounds.bottom() - pos.y) / bounds.height()),
+            moving.map(|(x, _)| f64::from(x) + f64::from(moved.x / bounds.width())),
+            moving.map(|(_, y)| f64::from(y) - f64::from(moved.y / bounds.height())),
+        )
+    } else {
+        // A modulated axis starts from its base share and moves by the pointer's travel, so
+        // pressing the live point never snaps the base to the modulated effective value.
+        let start = ui.data(|d| d.get_temp::<(f32, f32)>(absolute_start_id));
+        let anchored =
+            |axis: Option<HandleAxis<'_>>, base: Option<f32>, travel: f32, absolute: Option<f32>| -> Option<f64> {
+                match (axis, base, absolute) {
+                    (Some(axis), Some(base), Some(_)) if axis.modulated() => Some(f64::from(base) + f64::from(travel)),
+                    (_, _, absolute) => absolute.map(f64::from),
+                }
+            };
+        (
+            anchored(
+                x_axis,
+                start.map(|s| s.0),
+                moved.x / bounds.width(),
+                pointer.map(|pos| (pos.x - bounds.left()) / bounds.width()),
+            ),
+            anchored(
+                y_axis,
+                start.map(|s| s.1),
+                -moved.y / bounds.height(),
+                pointer.map(|pos| (bounds.bottom() - pos.y) / bounds.height()),
+            ),
         )
     };
     for (axis, keys, along) in [(x_axis, keys_x, along_x), (y_axis, keys_y, along_y)] {
@@ -1659,7 +2250,7 @@ fn handle(
         } else if keys != 0.0 {
             Some(axis.value_at(axis.share() + keys))
         } else {
-            along.map(|share| axis.value_at(f64::from(share)))
+            along.map(|share| axis.value_at(share))
         };
         if let Some(value) = value {
             actions.push(Action::new(
@@ -1672,6 +2263,7 @@ fn handle(
         }
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, &control.name));
+    Some(response)
 }
 
 /// The parts of a plot's line between `top` and `bottom`, each a line of its own: where the curve
@@ -1783,14 +2375,18 @@ fn with_alpha([r, g, b, a]: [u8; 4], alpha: u8) -> Color32 {
     let alpha = (u16::from(a) * u16::from(alpha) + 127) / 255;
     Color32::from_rgba_unmultiplied(r, g, b, u8::try_from(alpha).unwrap_or(u8::MAX))
 }
-fn normalized(p: &GraphParameter, log: bool) -> f64 {
+fn normalized_value(p: &GraphParameter, value: f64, log: bool) -> f64 {
     if log && p.min > 0.0 {
-        ((p.value.max(p.min).ln() - p.min.ln()) / (p.max.ln() - p.min.ln())).clamp(0.0, 1.0)
+        ((value.max(p.min).ln() - p.min.ln()) / (p.max.ln() - p.min.ln())).clamp(0.0, 1.0)
     } else if p.max > p.min {
-        ((p.value - p.min) / (p.max - p.min)).clamp(0.0, 1.0)
+        ((value - p.min) / (p.max - p.min)).clamp(0.0, 1.0)
     } else {
         0.0
     }
+}
+
+fn normalized(p: &GraphParameter, log: bool) -> f64 {
+    normalized_value(p, p.value, log)
 }
 #[allow(clippy::too_many_arguments)]
 fn paint_scaled(
@@ -1803,10 +2399,13 @@ fn paint_scaled(
     tokens: &Tokens,
     scale: Vec2,
     center: Option<Rect>,
+    live: bool,
 ) {
     let color = |c: [u8; 4]| tokens.color(c);
     let weight = scale.x.min(scale.y);
-    let lookup = |id: &str, norm: bool, log: bool| values.read(id, norm, log);
+    let lookup = |id: &str, norm: bool, log: bool| {
+        if live { values.read_live(id, norm, log) } else { values.read(id, norm, log) }
+    };
     let value = |v: &UiValue| v.evaluate(&lookup);
     let point = |p: &[UiValue; 2]| origin + Vec2::new(value(&p[0]), value(&p[1])) * scale;
     let rectangle = |r: &[UiValue; 4]| {
@@ -1863,34 +2462,38 @@ fn paint_scaled(
             Draw::Text { position, text, color: c, size, parameter, decimals, align, format } => {
                 let label = parameter.as_ref().and_then(|id| values.get(id)).map_or_else(
                     || text.clone(),
-                    |p| match format {
-                        TextFormat::Choice => {
-                            p.ui.options.get(p.value.round().max(0.0) as usize).cloned().unwrap_or_default()
+                    |p| {
+                        let value = if live { live_value(p) } else { p.value };
+                        match format {
+                            TextFormat::Choice => {
+                                p.ui.options.get(value.round().max(0.0) as usize).cloned().unwrap_or_default()
+                            }
+                            TextFormat::Frequency if value >= 1000.0 => {
+                                format!("{text}{} kHz", fixed(value / 1000.0, 2))
+                            }
+                            TextFormat::Tempo if value <= 0. => format!("{text}Auto"),
+                            TextFormat::Tempo => format!("{text}{} BPM", fixed(value, 2)),
+                            // `decimals` rounds the milliseconds a seconds-format dial asks for (0 keeps
+                            // the whole milliseconds later dials show).
+                            TextFormat::Seconds if value < 1. => {
+                                format!("{text}{} ms", fixed(value * 1000., (*decimals).min(3)))
+                            }
+                            TextFormat::Seconds => format!("{text}{} s", fixed(value, 2)),
+                            TextFormat::Percent => format!("{text}{}%", fixed(value * 100., 0)),
+                            TextFormat::Decibels => format!("{text}{} dB", fixed(value, 1)),
+                            TextFormat::Ratio => format!("{text}{}:1", fixed(value, *decimals)),
+                            TextFormat::Balance if value.abs() < 0.005 => format!("{text}C"),
+                            TextFormat::Balance => {
+                                format!("{text}{} {}", fixed(value.abs() * 100., 0), if value < 0. { "L" } else { "R" })
+                            }
+                            TextFormat::Key => format!("{text}{}", key_text(value)),
+                            _ => format!(
+                                "{text}{}{}{}",
+                                fixed(value, *decimals),
+                                if p.unit.is_empty() || p.unit == "%" { "" } else { " " },
+                                p.unit
+                            ),
                         }
-                        TextFormat::Frequency if p.value >= 1000.0 => {
-                            format!("{text}{} kHz", fixed(p.value / 1000.0, 2))
-                        }
-                        TextFormat::Tempo if p.value <= 0. => format!("{text}Auto"),
-                        TextFormat::Tempo => format!("{text}{} BPM", fixed(p.value, 2)),
-                        // `decimals` rounds the milliseconds a seconds-format dial asks for (0 keeps
-                        // the whole milliseconds later dials show).
-                        TextFormat::Seconds if p.value < 1. => {
-                            format!("{text}{} ms", fixed(p.value * 1000., (*decimals).min(3)))
-                        }
-                        TextFormat::Seconds => format!("{text}{} s", fixed(p.value, 2)),
-                        TextFormat::Percent => format!("{text}{}%", fixed(p.value * 100., 0)),
-                        TextFormat::Decibels => format!("{text}{} dB", fixed(p.value, 1)),
-                        TextFormat::Ratio => format!("{text}{}:1", fixed(p.value, *decimals)),
-                        TextFormat::Balance if p.value.abs() < 0.005 => format!("{text}C"),
-                        TextFormat::Balance => {
-                            format!("{text}{} {}", fixed(p.value.abs() * 100., 0), if p.value < 0. { "L" } else { "R" })
-                        }
-                        _ => format!(
-                            "{text}{}{}{}",
-                            fixed(p.value, *decimals),
-                            if p.unit.is_empty() || p.unit == "%" { "" } else { " " },
-                            p.unit
-                        ),
                     },
                 );
                 let mut position = point(position);
@@ -1979,7 +2582,7 @@ fn paint_scaled(
                         Some(Ok(texture)) => {
                             let mut r = rectangle(rect);
                             let mut uv = Rect::from_min_max(Pos2::new(uv[0], uv[1]), Pos2::new(uv[2], uv[3]));
-                            let size = texture.size_vec2() * uv.size();
+                            let size = texture.resolution_vec2() * uv.size();
                             if let Some([w, h]) = tile_size {
                                 uv.max = uv.min + Vec2::new(r.width() / (w * scale.x), r.height() / (h * scale.y));
                             } else if size.x > 0.0 && size.y > 0.0 && r.width() > 0.0 && r.height() > 0.0 {
@@ -2013,6 +2616,21 @@ fn paint_scaled(
         }
     }
 }
+/// How opaque an inactive control is drawn where no sheet styles `device-control[inactive]`.
+const INACTIVE_OPACITY: f32 = 0.45;
+
+/// A control's tooltip, with why it has no effect on a line of its own while it is inactive.
+fn inactive_tooltip(tooltip: &str, inactive: Option<&str>) -> String {
+    match inactive {
+        Some(reason) if tooltip.is_empty() => format!("Inactive: {reason}"),
+        Some(reason) => format!(
+            "{tooltip}
+Inactive: {reason}"
+        ),
+        None => tooltip.to_owned(),
+    }
+}
+
 fn control_selected(control: &CustomControl, values: &Values) -> bool {
     control.x.iter().chain(control.y.iter()).any(|binding| {
         values.get(&binding.parameter).is_some_and(|parameter| match control.gesture {
@@ -2033,7 +2651,15 @@ fn control_class(control: &suhina_device_sdk::ui::CustomControl) -> &'static str
         Some(Widget::Panel { .. }) => "device-section",
         Some(Widget::Separator) => "separator",
         Some(Widget::Envelope { .. }) => "envelope",
-        Some(Widget::SampleWaveform | Widget::WaveformPreview { .. }) => "waveform",
+        Some(Widget::CyclingScope { .. }) => "envelope",
+        Some(
+            Widget::SampleWaveform
+            | Widget::WaveformPreview { .. }
+            | Widget::OscillatorScope { .. }
+            | Widget::OscillatorMixScope { .. }
+            | Widget::ModulationScope { .. }
+            | Widget::FilterScope { .. },
+        ) => "waveform",
         Some(Widget::FilterBand { .. }) => "xy-control",
         _ => "device-control",
     }
@@ -2072,6 +2698,10 @@ fn paint_control(
     } else {
         drawings
     };
+    let live = matches!(
+        control.widget,
+        Some(Widget::Graphic { .. } | Widget::FilterBand { .. } | Widget::WaveformPreview { .. })
+    );
     let value = |v: &UiValue| v.evaluate(&|id, norm, log| values.read(id, norm, log));
     let knob = matches!(control.widget, Some(Widget::Knob { .. } | Widget::Dial { .. }));
     let (origin, scale) = control_frame(control, bounds);
@@ -2151,6 +2781,7 @@ fn paint_control(
                         tokens,
                         scale,
                         None,
+                        live,
                     );
                     continue;
                 }
@@ -2215,7 +2846,18 @@ fn paint_control(
                 continue;
             }
         }
-        paint_scaled(painter, &scope, std::slice::from_ref(draw), origin, values, loaded, tokens, scale, label_box);
+        paint_scaled(
+            painter,
+            &scope,
+            std::slice::from_ref(draw),
+            origin,
+            values,
+            loaded,
+            tokens,
+            scale,
+            label_box,
+            live,
+        );
         if !knob_effects
             && matches!(draw, Draw::Circle { .. })
             && let Some((center, radius)) = circle
@@ -2257,6 +2899,38 @@ fn control_frame(control: &CustomControl, bounds: Rect) -> (Pos2, Vec2) {
     }
     let origin = if knob { bounds.center() - native * scale * 0.5 } else { bounds.min };
     (origin, scale)
+}
+
+/// The circle a modulation arc should follow for a custom knob or dial, read from its drawings
+/// (the drawn circle, or the outer arc for a dial with an image face). Sliders, numbers and
+/// other controls return `None` and keep the delta bar/live readout only.
+fn modulation_arc(
+    control: &suhina_device_sdk::ui::CustomControl,
+    drawings: &[Draw],
+    bounds: Rect,
+    values: &Values,
+) -> Option<super::lfo_modulation::KnobArc> {
+    let knob_like = matches!(control.widget, Some(Widget::Knob { .. } | Widget::Dial { .. }))
+        || (control.widget.is_none()
+            && control.gesture == UiGesture::Drag
+            && super::lfo_modulation::canvas_control_mappable(control));
+    if !knob_like {
+        return None;
+    }
+    let (origin, scale) = control_frame(control, bounds);
+    let value = |v: &UiValue| v.evaluate(&|id, norm, log| values.read(id, norm, log));
+    let circle = drawings.iter().find_map(|draw| match draw {
+        Draw::Circle { center, radius, .. } => Some((center, radius)),
+        _ => None,
+    });
+    let outer_arc = drawings.iter().find_map(|draw| match draw {
+        Draw::Arc { center, radius, .. } => Some((center, radius)),
+        _ => None,
+    });
+    let (center, radius) = circle.or(outer_arc)?;
+    let center = origin + Vec2::new(value(&center[0]), value(&center[1])) * scale;
+    let radius = value(radius).clamp(0.0, 8192.0) * scale.x.min(scale.y);
+    super::lfo_modulation::KnobArc::around(center, radius, bounds)
 }
 
 /// The line a value control shows its value on, as wide as the control in `bounds`: its readout,
@@ -2407,6 +3081,12 @@ pub(crate) fn has_display(canvas: &DeviceUi) -> bool {
     canvas.controls.iter().any(|c| matches!(c.widget, Some(Widget::EqCurve)))
 }
 
+/// Whether `canvas` holds a line or a point that is dragged on its drawing ([`Widget::Handle`]):
+/// a display made of the canvas's own drawings (Multiband's crossovers).
+pub(crate) fn has_handles(canvas: &DeviceUi) -> bool {
+    canvas.controls.iter().any(|c| matches!(c.widget, Some(Widget::Handle { .. })))
+}
+
 fn fitted_control_bounds(control: &CustomControl, height_reduction: f32) -> [f32; 4] {
     let [x, mut y, w, mut h] = control.bounds;
     if matches!(control.widget, Some(Widget::SampleWaveform | Widget::EqCurve)) {
@@ -2441,6 +3121,60 @@ fn draw_stroke(ui: &egui::Ui, id: egui::Id) -> Option<(Pos2, Pos2)> {
     }
 }
 
+/// After a host-drawn display (the EQ's curve, the compressor's view) wrote its edits from
+/// `from` on: leaves out those of parameters a macro maps, which follow the macro (`macro_map`),
+/// so the display's other parameters still move, and marks the display while a macro maps any
+/// of its parameters.
+fn hold_mapped(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    bounds: Rect,
+    parameters: &[GraphParameter],
+    (track, at): (TrackId, &crate::detail::detail_view::DeviceAt),
+    actions: &mut Vec<Action>,
+    from: usize,
+) {
+    crate::detail::macro_map::hold(ui.ctx(), track, at, actions, from);
+    if crate::detail::macro_map::maps_any(ui.ctx(), track, at, parameters.iter().map(|p| p.id.as_str())) {
+        crate::detail::macro_map::mark(painter, bounds, colors().accent);
+    }
+}
+
+/// The parameters a control moves (its x and its y), by id and name.
+fn bound_params<'a>(control: &CustomControl, parameters: &'a [GraphParameter]) -> Vec<(&'a str, &'a str)> {
+    [control.x.as_ref(), control.y.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|b| parameters.iter().find(|p| p.id == b.parameter))
+        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .collect()
+}
+
+/// What every control does for a device group's macros (`macro_map`): leaves out its edits from
+/// `from` on of parameters a macro maps, which follow the macro, marks it while a macro maps one
+/// of the parameters it moves (`bound`), and gives `response`'s right-click Map to macro or Unmap
+/// for each of them (so an X/Y pad's Y can be unmapped with X free).
+#[allow(clippy::too_many_arguments)] // the control, where it is drawn and what dispatches for it
+fn follow_macros(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    bounds: Rect,
+    bound: &[(&str, &str)],
+    (track, at): (TrackId, &crate::detail::detail_view::DeviceAt),
+    response: Option<&egui::Response>,
+    actions: &mut Vec<Action>,
+    from: usize,
+) {
+    let Some(targets) = crate::detail::macro_map::of(ui.ctx(), track, at) else { return };
+    crate::detail::macro_map::hold(ui.ctx(), track, at, actions, from);
+    if bound.iter().any(|(id, _)| targets.mapping(id).is_some()) {
+        crate::detail::macro_map::mark(painter, bounds, colors().accent);
+    }
+    if let Some(response) = response {
+        crate::detail::macro_map::menu(response, track, &targets, bound, actions);
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // the canvas, its draw state and what dispatches for it
 pub(crate) fn show(
     ui: &mut egui::Ui,
@@ -2451,6 +3185,24 @@ pub(crate) fn show(
     track: TrackId,
     at: &crate::detail::detail_view::DeviceAt,
     actions: &mut Vec<Action>,
+) {
+    show_scaled(ui, rect, canvas, state, parameters, track, at, actions, canvas.strip);
+}
+
+/// [`show`], with the canvas scaled to `rect` on each axis, smaller too, when `scales` (a strip,
+/// or an expanded panel's window scaled as a whole with the window's size); otherwise only shown
+/// larger is stretched.
+#[allow(clippy::too_many_arguments)] // the canvas, its draw state and what dispatches for it
+pub(crate) fn show_scaled(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    canvas: &Arc<DeviceUi>,
+    state: &crate::detail::device_widgets::PanelState<'_>,
+    parameters: &[GraphParameter],
+    track: TrackId,
+    at: &crate::detail::detail_view::DeviceAt,
+    actions: &mut Vec<Action>,
+    scales: bool,
 ) {
     let address = at.0.iter().map(usize::to_string).collect::<Vec<_>>().join("-");
     let panel_id = format!("track-{}-device-{address}", track.0);
@@ -2480,8 +3232,9 @@ pub(crate) fn show(
     // bar. Any other canvas shown larger is stretched the same way; one shown shorter is fitted by
     // its controls (`fitted_size`), not squeezed.
     let stretch = Vec2::new(rect.width() / canvas.size[0].max(1.0), rect.height() / canvas.size[1].max(1.0));
-    // A canvas that follows its room grows its display instead (`fitted_size`).
-    let stretch = if canvas.strip {
+    // A canvas that follows its room grows its display instead (`fitted_size`); one scaled with
+    // a strip or a floating window is stretched to it.
+    let stretch = if scales {
         stretch
     } else if follows_room(canvas) {
         Vec2::splat(1.0)
@@ -2491,18 +3244,25 @@ pub(crate) fn show(
     let stretch = if (stretch - Vec2::splat(1.0)).length() < 0.001 { Vec2::splat(1.0) } else { stretch };
     // Shared by a device's compact and expanded canvases, but never part of its sound state.
     let page_id = crate::detail::detail_view::list_fold_id(ui, track, at).with("device-local-page");
-    let page = ui.ctx().data(|data| data.get_temp::<u16>(page_id)).unwrap_or(0).min(suhina_device_sdk::ui::MAX_PAGE);
+    // The page picked this run, or else the one the project keeps for the device.
+    let saved = parameters
+        .iter()
+        .rfind(|p| p.id == crate::detail::detail_view::SAVED_PAGE_ID)
+        .map_or(0, |p| p.value.clamp(0.0, f64::from(suhina_device_sdk::ui::MAX_PAGE)) as u16);
+    let page =
+        ui.ctx().data(|data| data.get_temp::<u16>(page_id)).unwrap_or(saved).min(suhina_device_sdk::ui::MAX_PAGE);
     let page_value = GraphParameter::host_value(suhina_device_sdk::ui::PAGE_ID, f32::from(page));
     let mut values = Values { time: ui.input(|i| i.time), ..Values::new(parameters) };
     values.by_id.insert(suhina_device_sdk::ui::PAGE_ID, &page_value);
     if canvas.animate_when.as_ref().is_some_and(|v| v.evaluate(&|id, norm, log| values.read(id, norm, log)) > 0.0) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
-    paint_scaled(&painter, &panel, &canvas.layers, rect.min, &values, &loaded, &tokens, stretch, None);
+    paint_scaled(&painter, &panel, &canvas.layers, rect.min, &values, &loaded, &tokens, stretch, None, true);
     let sample_panel = canvas.controls.iter().any(|c| matches!(c.widget, Some(Widget::SampleWaveform)));
     let reduction = canvas.size[1] - fitted_size(canvas, rect.height()).y;
     let stroke_id = ui.scope_id().with(("sd-draw", track.0, device));
     let stroke = draw_stroke(ui, stroke_id);
+    let base_opacity = ui.opacity();
     for (control, drawings) in canvas.controls.iter().zip(&loaded.controls) {
         if sample_panel
             && control
@@ -2512,7 +3272,7 @@ pub(crate) fn show(
                 .any(|binding| matches!(binding.parameter.as_str(), "warp" | "warp_mode" | "warp_beats" | "source_bpm"))
             && !ui
                 .ctx()
-                .data(|data| data.get_temp::<Arc<suhina_engine::AudioData>>(sample_source_id(track, device)))
+                .data(|data| data.get_temp::<Arc<suhina_engine::AudioData>>(sample_source_id_at(track, &at.0)))
                 .is_some_and(|source| !source.samples.is_empty())
         {
             continue;
@@ -2523,7 +3283,41 @@ pub(crate) fn show(
         }
         let [x, y, w, h] = fitted_control_bounds(control, reduction);
         let bounds = Rect::from_min_size(rect.min + Vec2::new(x, y) * stretch, Vec2::new(w, h) * stretch);
-        let control_scope = crate::kit::element::DEVICE_CONTROL.id(&control.id).enter();
+        // A control with no effect in the device's current state is drawn dimmed and says why, but
+        // still takes edits: dimming changes no parameter (`active_when`, sdk-custom-ui.md).
+        let inactive = control
+            .active_when
+            .as_ref()
+            .filter(|active| active.condition.evaluate(&|id, norm, log| values.read(id, norm, log)) <= 0.0)
+            .map(|active| active.reason.as_str());
+        let control_scope = match inactive {
+            Some(_) => crate::kit::element::DEVICE_CONTROL.id(&control.id).attribute("inactive", "").enter(),
+            None => crate::kit::element::DEVICE_CONTROL.id(&control.id).enter(),
+        };
+        // The sheet's `device-control[inactive] { opacity }` (the base sheet's 0.45), or that.
+        let opacity = if inactive.is_some() {
+            match control_scope
+                .style()
+                .and_then(|style| style.authored_value(suhina_style::property::Property::Opacity))
+            {
+                Some(suhina_style::value::Value::Number(opacity)) => opacity.clamp(0.0, 1.0),
+                _ => INACTIVE_OPACITY,
+            }
+        } else {
+            1.0
+        };
+        ui.set_opacity(base_opacity * opacity);
+        let mut painter = painter.clone();
+        painter.multiply_opacity(opacity);
+        let restated;
+        let control = match inactive {
+            Some(reason) => {
+                restated =
+                    CustomControl { tooltip: inactive_tooltip(&control.tooltip, Some(reason)), ..control.clone() };
+                &restated
+            }
+            None => control,
+        };
         // The panel's sheet hides a control with `display: none`: artwork in a light and a dark
         // version, under `@media (prefers-color-scheme: …)`.
         if control_scope
@@ -2532,16 +3326,256 @@ pub(crate) fn show(
         {
             continue;
         }
+        // LFO modulation: while a mapping slot is armed, an unmapped parameter of another
+        // device on the track takes the click as its target. Mapped parameters keep their real
+        // control instead: dragging edits the base anchor, clicking opens the mapping menu, and
+        // Map mode paints a badge that tells the active LFO's mapping from any other LFO's.
+        let bound_parameter = control
+            .x
+            .as_ref()
+            .or(control.y.as_ref())
+            .map(|binding| binding.parameter.as_str())
+            .and_then(|id| parameters.iter().find(|p| p.id == id && !p.id.starts_with('#')));
+        let mut mapped_targets: Vec<(&GraphParameter, &crate::detail::detail_view::ModulatedParamBox)> = Vec::new();
+        for binding in [control.x.as_ref(), control.y.as_ref()].into_iter().flatten() {
+            let Some(mapped) = state.modulated.iter().find(|m| m.param == binding.parameter) else { continue };
+            let Some(parameter) = parameters.iter().find(|p| p.id == mapped.param && !p.id.starts_with('#')) else {
+                continue;
+            };
+            if !mapped_targets.iter().any(|(known, _)| known.id == parameter.id) {
+                mapped_targets.push((parameter, mapped));
+            }
+        }
+        let target_armed = bound_parameter.and_then(|parameter| {
+            super::lfo_modulation::target_mode(
+                ui.ctx(),
+                track,
+                at,
+                state.builtin,
+                parameter,
+                super::lfo_modulation::canvas_control_mappable(control),
+            )
+        });
+        if let Some(armed) = target_armed.as_ref().filter(|_| mapped_targets.is_empty()) {
+            let accent = colors().accent;
+            let field = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+            super::lfo_modulation::paint_target_fill(&field, bounds, accent);
+            paint_control(
+                &field,
+                &painter,
+                control,
+                drawings,
+                bounds,
+                &values,
+                &loaded,
+                &tokens,
+                None,
+                canvas.accent_on,
+            );
+            super::lfo_modulation::paint_target_frame(&field, bounds, accent);
+            super::lfo_modulation::target_click(
+                ui,
+                bounds,
+                ui.scope_id().with(("lfo-map-target", track.0, &at.0, &control.id)),
+                track,
+                at,
+                bound_parameter.map_or("", |p| p.id.as_str()),
+                bound_parameter.map_or("", |p| p.name.as_str()),
+                armed,
+                actions,
+            );
+            continue;
+        }
+        if let Some(Widget::LfoScope { .. }) = &control.widget {
+            let field = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+            let palette = colors();
+            ui.push_id(ui.scope_id().with(("lfo-scope", track.0, &at.0, &control.id)), |ui| {
+                super::lfo_modulation::show_scope(
+                    ui,
+                    &field,
+                    bounds,
+                    parameters,
+                    track,
+                    state.device,
+                    at,
+                    palette.accent,
+                    palette.text_primary,
+                    palette.border,
+                    palette.control_background,
+                    &control.name,
+                );
+            });
+            continue;
+        }
+        if matches!(control.widget, Some(Widget::LfoMappings)) {
+            let field = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+            super::lfo_modulation::show_mappings(ui, &field, bounds, state, track, at, actions);
+            continue;
+        }
+        if let Some(mapping) = &state.mapping
+            && let Some(parameter) = control.x.as_ref().or(control.y.as_ref()).map(|binding| binding.parameter.as_str())
+            && mapping.candidates.iter().any(|id| id == parameter)
+        {
+            let position = mapping.mapped.iter().position(|id| id == parameter);
+            let selected = super::device_mapping::selected(ui.ctx(), track, at).as_deref() == Some(parameter);
+            let display =
+                parameters.iter().find(|p| p.id == parameter).map_or(control.name.as_str(), |p| p.name.as_str());
+            paint_control(
+                &painter.with_clip_rect(bounds.intersect(painter.clip_rect())),
+                &painter,
+                control,
+                drawings,
+                bounds,
+                &values,
+                &loaded,
+                &tokens,
+                None,
+                canvas.accent_on,
+            );
+            let status =
+                position.map_or_else(|| "not mapped".to_owned(), |index| format!("controller dial {}", index + 1));
+            let hit = ui
+                .interact(bounds, ui.scope_id().with(("sd-map", track.0, &at.0, &control.id)), egui::Sense::click())
+                .on_hover_text(format!("{display}: {status} — click to edit the parameter map"));
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Map parameter {display}")));
+            let overlay_painter = painter.with_clip_rect(bounds.intersect(painter.clip_rect()));
+            super::device_mapping::paint_overlay(&overlay_painter, bounds, position, selected, mapping.compact);
+            if hit.clicked() {
+                super::device_mapping::select(ui.ctx(), track, at, parameter);
+            }
+            continue;
+        }
         if matches!(control.widget, Some(Widget::Envelope { .. })) {
             let role = crate::kit::element::ENVELOPE.enter();
             let style = role.style();
             let mut styled_ui = role.ui(ui);
             let ui = &mut *styled_ui;
-            envelope(ui, bounds, control, parameters, (track, device), actions, style.as_ref());
+            let from = actions.len();
+            envelope(ui, bounds, control, parameters, (track, at), actions, style.as_ref(), inactive);
+            let bound: Vec<(&str, &str)> = match &control.widget {
+                Some(Widget::Envelope { attack, decay, level, release }) => {
+                    [Some(attack), Some(decay), Some(level), release.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| parameters.iter().find(|p| &p.id == id))
+                        .map(|p| (p.id.as_str(), p.name.as_str()))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            follow_macros(ui, &painter, bounds, &bound, (track, at), None, actions, from);
+            continue;
+        }
+        if let Some(Widget::OscillatorScope { wave, shape }) = &control.widget {
+            let role = crate::kit::element::WAVEFORM.enter();
+            let style = role.style();
+            let response = ui
+                .interact(
+                    bounds,
+                    ui.scope_id().with(("sd-osc-scope", track.0, &at.0, &control.id)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(&control.tooltip);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &control.name));
+            let painter = ui.painter_at(bounds.intersect(ui.clip_rect()));
+            oscillator_scope(&painter, bounds, wave, shape.as_deref(), parameters, &tokens, style.as_ref());
+            continue;
+        }
+        if let Some(Widget::OscillatorMixScope { sources, noise }) = &control.widget {
+            let role = crate::kit::element::WAVEFORM.enter();
+            let style = role.style();
+            let response = ui
+                .interact(
+                    bounds,
+                    ui.scope_id().with(("sd-mix-scope", track.0, &at.0, &control.id)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(&control.tooltip);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &control.name));
+            let painter = ui.painter_at(bounds.intersect(ui.clip_rect()));
+            oscillator_mix_scope(&painter, bounds, sources, noise.as_ref(), parameters, &tokens, style.as_ref());
+            continue;
+        }
+        if let Some(Widget::ModulationScope { shape, amount, enabled }) = &control.widget {
+            let role = crate::kit::element::WAVEFORM.enter();
+            let style = role.style();
+            let response = ui
+                .interact(
+                    bounds,
+                    ui.scope_id().with(("sd-mod-scope", track.0, &at.0, &control.id)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(&control.tooltip);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &control.name));
+            let painter = ui.painter_at(bounds.intersect(ui.clip_rect()));
+            modulation_scope(
+                &painter,
+                bounds,
+                shape,
+                amount.as_deref(),
+                enabled.as_deref(),
+                parameters,
+                &tokens,
+                style.as_ref(),
+            );
+            continue;
+        }
+        if let Some(Widget::FilterScope { mode, cutoff, resonance }) = &control.widget {
+            let role = crate::kit::element::WAVEFORM.enter();
+            let style = role.style();
+            let response = ui
+                .interact(
+                    bounds,
+                    ui.scope_id().with(("sd-filter-scope", track.0, &at.0, &control.id)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(&control.tooltip);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &control.name));
+            let painter = ui.painter_at(bounds.intersect(ui.clip_rect()));
+            filter_scope(&painter, bounds, mode, cutoff, resonance.as_deref(), parameters, &tokens, style.as_ref());
+            continue;
+        }
+        if let Some(Widget::CyclingScope { tilt, hold }) = &control.widget {
+            let role = crate::kit::element::ENVELOPE.enter();
+            let style = role.style();
+            let from = actions.len();
+            let response =
+                cycling_scope(ui, bounds, control, tilt, hold, parameters, track, at, actions, &tokens, style.as_ref());
+            // Both axes follow the macros: a mapped axis is left to its macro while the other
+            // still moves, the scope is marked, and its menu maps or unmaps each axis.
+            let bound: Vec<(&str, &str)> = [tilt, hold]
+                .into_iter()
+                .filter_map(|id| parameters.iter().find(|p| &p.id == id))
+                .map(|p| (p.id.as_str(), p.name.as_str()))
+                .collect();
+            follow_macros(ui, &painter, bounds, &bound, (track, at), response.as_ref(), actions, from);
             continue;
         }
         if matches!(control.widget, Some(Widget::SampleRecording)) {
-            sample_recording(ui, bounds, track, device, actions);
+            let address = at.value();
+            sample_recording(ui, bounds, track, &address, sample_source_id_at(track, &at.0), actions);
+            continue;
+        }
+        if matches!(control.widget, Some(Widget::SampleAnalysis)) {
+            // Its text in the panel sheet's ink (`device-control { color }`), so it reads over a
+            // canvas's own artwork as the canvas's other text does, not in the theme's.
+            let look = super::instrument_analysis::Look {
+                ink: control_scope.color(),
+                accent: control_scope.accent(),
+                scale: stretch.min_elem(),
+                ground: canvas_ground(canvas, &loaded, control.bounds),
+            };
+            super::instrument_analysis::show(ui, bounds, look, track, at, actions);
+            continue;
+        }
+        if matches!(control.widget, Some(Widget::SampleFile)) {
+            let look = super::instrument_analysis::Look {
+                ink: control_scope.color(),
+                accent: control_scope.accent(),
+                scale: stretch.min_elem(),
+                ground: None,
+            };
+            super::instrument_analysis::sample_file(ui, bounds, look, sample_source_id_at(track, &at.0));
             continue;
         }
         if matches!(control.widget, Some(Widget::DeviceSwitch)) {
@@ -2564,24 +3598,66 @@ pub(crate) fn show(
             let style = role.style();
             let mut styled_ui = role.ui(ui);
             let ui = &mut *styled_ui;
+            let from = actions.len();
             sample_waveform(
                 ui,
                 bounds,
                 parameters,
                 track,
+                at,
                 device,
+                &at.0,
                 at.value(),
                 actions,
                 !canvas.controls.iter().any(|c| matches!(c.widget, Some(Widget::SampleRecording))),
                 style.as_ref(),
+                inactive,
             );
+            crate::detail::macro_map::hold(ui.ctx(), track, at, actions, from);
+            continue;
+        }
+        // Strands is host-drawn from its expressions: the modes' energies and the strike are
+        // usually the device's live values (`#r0` …), the rest its parameters.
+        if let Some(Widget::Strands {
+            modes,
+            since,
+            velocity,
+            height,
+            thickness,
+            speed,
+            presence,
+            light,
+            mid,
+            shadow,
+            thread,
+        }) = &control.widget
+        {
+            let read = |v: &suhina_device_sdk::ui::UiValue| v.evaluate(&|id, norm, log| values.read(id, norm, log));
+            let mut energies = [0.0; 6];
+            for (energy, mode) in energies.iter_mut().zip(modes) {
+                *energy = read(mode);
+            }
+            let inputs = super::strands::Inputs {
+                modes: energies,
+                since: read(since),
+                velocity: read(velocity),
+                height: read(height),
+                thickness: read(thickness),
+                speed: read(speed),
+                presence: read(presence),
+                colors: [*light, *mid, *shadow, *thread],
+            };
+            let id = ui.scope_id().with(("strands", track.0, device, &control.id));
+            super::strands::show(ui, &painter, bounds, id, &inputs);
             continue;
         }
         // The EqCurve is host-drawn: the SDK's validator only lets the built-in EQ's own
         // parameter set claim the shape, so this canvas can only be its panel.
         if matches!(control.widget, Some(Widget::EqCurve)) {
             // `eq-curve` is no element of the registry, so it is drawn in the control's scope.
+            let from = actions.len();
             super::eq_curve::show(ui, bounds, parameters, track, at, actions);
+            hold_mapped(ui, &painter, bounds, parameters, (track, at), actions, from);
             continue;
         }
         // The CompressorDisplay is host-drawn as well: only the built-in Compressor's own
@@ -2592,11 +3668,14 @@ pub(crate) fn show(
                 reduction: tokens.color([3, 0, 2, 255]),
                 level: tokens.color([3, 0, 3, 255]),
             };
+            let from = actions.len();
             super::compressor_display::show(ui, bounds, parameters, palette, track, at, actions);
+            hold_mapped(ui, &painter, bounds, parameters, (track, at), actions, from);
             continue;
         }
         if let Some(Widget::Handle { color: line_color, span, offset, dot, relative, hollow }) = &control.widget {
-            handle(
+            let from = actions.len();
+            let response = handle(
                 ui,
                 &painter,
                 (rect, bounds, stretch),
@@ -2613,9 +3692,12 @@ pub(crate) fn show(
                 (track, at),
                 actions,
             );
+            let bound = bound_params(control, parameters);
+            follow_macros(ui, &painter, bounds, &bound, (track, at), response.as_ref(), actions, from);
             continue;
         }
         if let UiGesture::Draw(wanted) = control.gesture {
+            let from = actions.len();
             let response = ui
                 .interact(
                     bounds,
@@ -2704,9 +3786,11 @@ pub(crate) fn show(
             }
             response.widget_info(|| {
                 let mut info = egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &control.name);
-                info.current_text_value = Some(format!("{}: {} {}", p.name, p.value, p.unit));
+                info.current_text_value = Some(spoken_value(p));
                 info
             });
+            let bound = bound_params(control, parameters);
+            follow_macros(ui, &painter, bounds, &bound, (track, at), Some(&response), actions, from);
             continue;
         }
         if let Some(binding) = &control.x
@@ -2741,7 +3825,13 @@ pub(crate) fn show(
                 response.scroll_to_me(None);
             }
             if response.clicked() || keyboard {
-                ui.ctx().data_mut(|data| data.insert_temp(page_id, page.min(suhina_device_sdk::ui::MAX_PAGE)));
+                let page = page.min(suhina_device_sdk::ui::MAX_PAGE);
+                ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
+                // Kept with the project, outside the undo history, so the panel opens here again.
+                actions.push(Action::new(
+                    "device.showPage",
+                    json!({ "track": track.0, "device": at.value(), "page": page }),
+                ));
                 if matches!(control.gesture, UiGesture::Expand(_)) {
                     crate::detail::detail_view::open_expanded(ui.ctx(), track, at.clone());
                 }
@@ -2770,6 +3860,7 @@ pub(crate) fn show(
                 Some(&response),
                 canvas.accent_on,
             );
+            let from = actions.len();
             if response.clicked() {
                 if let Some(x) = &control.x {
                     actions.push(Action::new(
@@ -2782,6 +3873,7 @@ pub(crate) fn show(
                 }
                 crate::detail::detail_view::open_expanded(ui.ctx(), track, at.clone());
             }
+            follow_macros(ui, &painter, bounds, &[], (track, at), None, actions, from);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &control.name));
             continue;
         }
@@ -2858,7 +3950,22 @@ pub(crate) fn show(
             );
             continue;
         }
-        let tooltip = if sample_panel && control.y.as_ref().is_some_and(|b| b.parameter == "source_bpm") {
+        let tooltip = if !mapped_targets.is_empty() {
+            let mapped = mapped_targets
+                .iter()
+                .map(|(parameter, mapping)| {
+                    let live = parameter.modulation.map_or_else(String::new, |m| {
+                        super::lfo_modulation::live_suffix(Some(m.effective), m.clamped, &parameter.unit)
+                    });
+                    format!(
+                        "{} base {:.2}{live} is driven by {} (LFO slot {}) — drag to move its base; click for the mapping menu",
+                        parameter.name, parameter.value, mapping.source_name, mapping.slot
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            inactive_tooltip(&mapped, inactive)
+        } else if sample_panel && control.y.as_ref().is_some_and(|b| b.parameter == "source_bpm") {
             let source = parameters.iter().find(|p| p.id == "source_bpm").map_or(0., |p| p.value);
             let enabled = parameters.iter().find(|p| p.id == "warp").is_some_and(|p| p.value > 0.);
             let bpm = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::unique("sampler-tempo"))).unwrap_or(120.);
@@ -2890,6 +3997,7 @@ pub(crate) fn show(
             let mut value = p.value;
             let suffix = if *format == suhina_device_sdk::ui::TextFormat::Frequency { " Hz" } else { suffix.as_str() };
             let fine = ui.input(|i| if i.modifiers.shift { 0.1 } else { 1.0 });
+            let mapped = mapped_targets.iter().any(|(parameter, _)| parameter.id == p.id);
             let response = ui
                 .push_id(("sd-number", track.0, &at.0, &control.id), |ui| {
                     ui.put(
@@ -2903,9 +4011,65 @@ pub(crate) fn show(
                     )
                 })
                 .inner
-                .on_hover_text("Drag to adjust, click to type; Shift for precision");
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &control.name));
-            if value.is_finite() && (response.changed() || response.drag_stopped()) {
+                .on_hover_text(if mapped {
+                    tooltip.clone()
+                } else {
+                    inactive_tooltip("Drag to adjust, click to type; Shift for precision", inactive)
+                });
+            let click_only = mapped && response.clicked() && !response.dragged() && !response.double_clicked();
+            if mapped && click_only {
+                value = p.value;
+                // Keep DragValue's focus so a click still enters click-to-type; Escape ownership
+                // tracks the text edit it opens.
+            }
+            response.widget_info(|| {
+                let name = if mapped { format!("{} mapped by LFO", p.name) } else { control.name.clone() };
+                egui::WidgetInfo::labeled(egui::Role::SpinButton, true, name)
+            });
+            if let Some((parameter, mapping)) =
+                mapped_targets.iter().find(|(parameter, _)| parameter.id == p.id).copied()
+            {
+                let palette = colors();
+                let preview = super::lfo_modulation::modulation_at_base(
+                    parameter.shape(),
+                    parameter.modulation,
+                    parameter.value,
+                    value,
+                );
+                super::lfo_modulation::paint_modulation_indicator(
+                    &painter,
+                    bounds,
+                    parameter.shape(),
+                    value,
+                    preview,
+                    None,
+                    0,
+                    palette.accent,
+                    palette.border,
+                );
+                super::lfo_modulation::paint_live_readout(
+                    &painter,
+                    bounds,
+                    preview,
+                    &parameter.unit,
+                    palette.accent,
+                    crate::kit::style_class::surface_or(palette.panel_background),
+                    0,
+                );
+                if let Some(marker) = super::lfo_modulation::map_marker(ui.ctx(), track, at, mapping) {
+                    super::lfo_modulation::paint_map_mode_marker(
+                        &painter,
+                        bounds,
+                        marker,
+                        palette.accent,
+                        palette.text_secondary,
+                        crate::kit::style_class::surface_or(palette.panel_background),
+                    );
+                }
+                super::lfo_modulation::mapped_popup(&response, mapping, &parameter.name, track, actions);
+            }
+            let from = actions.len();
+            if !click_only && value.is_finite() && (response.changed() || response.drag_stopped()) {
                 actions.push(Action::new(
                     "device.setParam",
                     json!({
@@ -2914,6 +4078,8 @@ pub(crate) fn show(
                     }),
                 ));
             }
+            let bound = [(p.id.as_str(), p.name.as_str())];
+            follow_macros(ui, &painter, bounds, &bound, (track, at), Some(&response), actions, from);
             continue;
         }
         let response = ui
@@ -2941,8 +4107,13 @@ pub(crate) fn show(
             Some(&response),
             canvas.accent_on,
         );
-        if response.is_pointer_button_down_on() || response.clicked() || response.drag_started() {
+        let mapped_click =
+            !mapped_targets.is_empty() && response.clicked() && !response.dragged() && !response.double_clicked();
+        if (response.is_pointer_button_down_on() || response.clicked() || response.drag_started()) && !mapped_click {
             response.request_focus();
+        }
+        if mapped_click {
+            response.surrender_focus();
         }
         let focused = response.has_focus();
         remember_keyboard_owner(&response);
@@ -2959,6 +4130,11 @@ pub(crate) fn show(
         let typed_at = readout_line(control, drawings, bounds, &values).unwrap_or(response.rect);
         let (held_steps, held_shift, typed) =
             if takes_values { crate::kit::widgets::value_keys_at(ui, &response, typed_at) } else { (0, false, None) };
+        if mapped_click {
+            // A plain click opens the mapping menu, not a keyboard edit: let the value keys go so
+            // arrows and Escape reach the menu and Map mode instead of editing behind it.
+            crate::kit::widgets::release_value_keys(ui.ctx(), response.id);
+        }
         let typed_value = typed.and_then(|t| t.trim().replace(',', ".").parse::<f64>().ok());
         // A typed number is in the unit the value is shown in (50 on a percentage is 50 %).
         let shown = shown_format(control, drawings);
@@ -2986,16 +4162,28 @@ pub(crate) fn show(
         });
         let mut control_actions = Vec::new();
         let mut descriptions = Vec::new();
+        let mut mapped_values: Vec<(&str, f64)> = Vec::new();
+        let mut mapped_click_only = false;
         for (axis, binding) in [control.x.as_ref(), control.y.as_ref()].into_iter().enumerate() {
             let Some(binding) = binding else { continue };
             let Some(p) = parameters.iter().find(|p| p.id == binding.parameter) else { continue };
-            descriptions.push(format!("{}: {} {}", p.name, p.value, p.unit));
+            descriptions.push(spoken_value(p));
             if control.gesture == UiGesture::Menu {
                 let key_open =
                     focused && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
                 // The menu sits a little clear of its control: glued to its bottom edge it
                 // reads as clipping into it (the EQ's Mode, seen in use).
                 let mut popup = egui::Popup::menu(&response).gap(2.0);
+                // A canvas whose sheet gives its menus a ground of their own (`popup {
+                // background-color }`) keeps its look in them: its rows' ink on its own surface,
+                // not on the theme's (a dark theme's frame under an ivory canvas's dark ink). Read
+                // only while the menu shows or opens, so a closed menu costs no element.
+                if popup.is_open() || response.clicked() || key_open {
+                    let ground = crate::kit::element::POPUP.enter().background_or(Color32::TRANSPARENT);
+                    if ground.a() > 0 {
+                        popup = popup.frame(egui::Frame::popup(ui.style()).fill(ground));
+                    }
+                }
                 if response.double_clicked() {
                     popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(false)));
                     control_actions.push(Action::new("device.setParam",json!({"track":track.0,"device":at.value(),"param":p.id,"value":p.default,"gesture":control.id})));
@@ -3103,11 +4291,18 @@ pub(crate) fn show(
                     let back_id = response.id.with("position-back");
                     let held = ui.data(|data| data.get_temp::<f64>(held_id)).filter(|_| !response.drag_started());
                     let from = held.unwrap_or_else(|| {
-                        let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(bounds.center());
-                        if axis == 0 {
-                            (press.x - bounds.left()) as f64 / w as f64
+                        // A modulated axis starts from its base share and moves by the pointer's
+                        // travel, so pressing the live point never snaps the base to the effective
+                        // value. An unmodulated one starts where it was pressed.
+                        if p.modulation.is_some_and(|m| m.effective.is_finite()) {
+                            normalized(p, binding.logarithmic)
                         } else {
-                            (bounds.bottom() - press.y) as f64 / h as f64
+                            let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(bounds.center());
+                            if axis == 0 {
+                                (press.x - bounds.left()) as f64 / w as f64
+                            } else {
+                                (bounds.bottom() - press.y) as f64 / h as f64
+                            }
                         }
                     });
                     let delta = crate::kit::widgets::value_drag_delta(ui, &response);
@@ -3129,7 +4324,7 @@ pub(crate) fn show(
                     ui.data_mut(|data| data.insert_temp(back_id, back));
                     crate::kit::widgets::value_drag_returns_to(ui.ctx(), back);
                 }
-                UiGesture::Position if response.clicked() => {
+                UiGesture::Position if response.clicked() && mapped_targets.is_empty() => {
                     if let Some(pos) = response.interact_pointer_pos() {
                         next = if axis == 0 {
                             (pos.x - bounds.left()) as f64 / w as f64
@@ -3158,7 +4353,9 @@ pub(crate) fn show(
                     }
                 }
                 UiGesture::Toggle if response.clicked() => next = if old >= 0.5 { 0.0 } else { 1.0 },
-                UiGesture::Set(value) | UiGesture::Tab(value) if response.clicked() || button => {
+                UiGesture::Set(value) | UiGesture::Tab(value)
+                    if (response.clicked() || button) && mapped_targets.is_empty() =>
+                {
                     let value = if matches!(control.gesture, UiGesture::Tab(_)) && p.value == f64::from(value) {
                         0.
                     } else {
@@ -3184,7 +4381,10 @@ pub(crate) fn show(
             } else {
                 p.min + next.clamp(0.0, 1.0) * (p.max - p.min)
             };
-            let step_click = if matches!(control.widget, Some(Widget::Stepper { .. })) && response.clicked() {
+            let step_click = if matches!(control.widget, Some(Widget::Stepper { .. }))
+                && response.clicked()
+                && mapped_targets.is_empty()
+            {
                 response
                     .interact_pointer_pos()
                     .filter(|pos| pos.x >= bounds.right() - 12.)
@@ -3226,6 +4426,9 @@ pub(crate) fn show(
             if let Some(typed) = typed_here {
                 value = typed_in_shown_unit(typed, shown, p.value).clamp(p.min, p.max);
             }
+            if mapped_targets.iter().any(|(parameter, _)| parameter.id == p.id) {
+                mapped_values.push((p.id.as_str(), value));
+            }
             // Reuse the SDK's discrete/range rules through the shared command.
             let changed = next != old || response.double_clicked() || step_click != 0 || typed_here.is_some();
             let interacting = response.clicked()
@@ -3234,7 +4437,16 @@ pub(crate) fn show(
                 || dx != 0
                 || dy != 0
                 || (control.gesture == UiGesture::Momentary && (held || was_held));
-            if (interacting && changed) || response.drag_stopped() || (was_held && !held) {
+            if mapped_targets.iter().any(|(parameter, _)| parameter.id == p.id)
+                && response.clicked()
+                && !response.dragged()
+                && !response.double_clicked()
+            {
+                mapped_click_only = true;
+            }
+            if (mapped_targets.is_empty() || !mapped_click_only)
+                && ((interacting && changed) || response.drag_stopped() || (was_held && !held))
+            {
                 control_actions.push(Action::new(
                     "device.setParam",
                     json!({
@@ -3244,8 +4456,63 @@ pub(crate) fn show(
                 ));
             }
         }
+        // A parameter a macro maps follows the macro (`macro_map`): its control is marked, its
+        // own moves send nothing and its right-click unmaps it; any other's offers Map to macro.
+        let bound = bound_params(control, parameters);
+        follow_macros(ui, &painter, bounds, &bound, (track, at), Some(&response), &mut control_actions, 0);
         // Both axes are one undo gesture, including a single click or a keyboard step.
         actions.extend(control_actions);
+        for (row, &(parameter, mapping)) in mapped_targets.iter().enumerate() {
+            let palette = colors();
+            let base =
+                mapped_values.iter().find(|(id, _)| *id == parameter.id).map_or(parameter.value, |&(_, value)| value);
+            let preview = super::lfo_modulation::modulation_at_base(
+                parameter.shape(),
+                parameter.modulation,
+                parameter.value,
+                base,
+            );
+            let arc = modulation_arc(control, drawings, bounds, &values);
+            super::lfo_modulation::paint_modulation_indicator(
+                &painter,
+                bounds,
+                parameter.shape(),
+                base,
+                preview,
+                arc,
+                row,
+                palette.accent,
+                palette.border,
+            );
+            super::lfo_modulation::paint_live_readout(
+                &painter,
+                bounds,
+                preview,
+                &parameter.unit,
+                palette.accent,
+                crate::kit::style_class::surface_or(palette.panel_background),
+                row,
+            );
+            if let Some(marker) = super::lfo_modulation::map_marker(ui.ctx(), track, at, mapping) {
+                super::lfo_modulation::paint_map_mode_marker(
+                    &painter,
+                    bounds,
+                    marker,
+                    palette.accent,
+                    palette.text_secondary,
+                    crate::kit::style_class::surface_or(palette.panel_background),
+                );
+            }
+        }
+        if !mapped_targets.is_empty() {
+            let popup_mappings: Vec<(&crate::detail::detail_view::ModulatedParamBox, &str)> =
+                mapped_targets.iter().map(|(parameter, mapping)| (*mapping, parameter.name.as_str())).collect();
+            super::lfo_modulation::mapped_popups(&response, &popup_mappings, track, actions);
+        }
+        let mapped_label = (!mapped_targets.is_empty()).then(|| {
+            let names: Vec<&str> = mapped_targets.iter().map(|(parameter, _)| parameter.name.as_str()).collect();
+            format!("{} mapped by LFO", names.join(" and "))
+        });
         response.widget_info(|| {
             let kind = if matches!(
                 control.gesture,
@@ -3255,7 +4522,8 @@ pub(crate) fn show(
             } else {
                 egui::Role::SpinButton
             };
-            let mut info = egui::WidgetInfo::labeled(kind, true, &control.name);
+            let label = mapped_label.as_deref().unwrap_or(&control.name);
+            let mut info = egui::WidgetInfo::labeled(kind, true, label);
             info.current_text_value = Some(descriptions.join(", "));
             info
         });
@@ -3274,6 +4542,7 @@ pub(crate) fn show(
             }
         }
     }
+    ui.set_opacity(base_opacity);
 }
 
 #[cfg(test)]
@@ -3284,3 +4553,17 @@ mod tests;
 #[allow(clippy::duplicate_mod)]
 #[path = "../../../device-sdk/examples/delay.rs"]
 mod delay_example;
+
+/// A MIDI key parameter's value as its note name (60 is C3), the way the host names keys.
+fn key_text(value: f64) -> String {
+    crate::interaction::key_name::key_name(value.round().clamp(0.0, 127.0) as u8)
+}
+
+/// What a screen reader hears for a bound parameter: a key by its note name, others with their unit.
+fn spoken_value(p: &GraphParameter) -> String {
+    if p.unit == "key" {
+        format!("{}: {}", p.name, key_text(p.value))
+    } else {
+        format!("{}: {} {}", p.name, p.value, p.unit)
+    }
+}

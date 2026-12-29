@@ -27,8 +27,9 @@ describe a file. Read only the ones that match your task.
    `unreachable!`, `todo!`, `unimplemented!`): return the crate's error type, and treat
    input-derived numbers as hostile (`get()`, `checked_*`, allocations capped). No `unsafe`, except
    small, tested blocks with a `// SAFETY:` comment behind a safe API in `crates/ipc`,
-   `crates/plugin-host` ([ADR 0006](docs/decisions/0006-plug-in-hosting.md)) and `crates/mp3`
-   ([ADR 0029](docs/decisions/0029-mp3-encoder.md)).
+   `crates/plugin-host` ([ADR 0006](docs/decisions/0006-plug-in-hosting.md)), `crates/mp3`
+   ([ADR 0029](docs/decisions/0029-mp3-encoder.md)) and `crates/mac-open`
+   ([ADR 0042](docs/decisions/0042-installers.md)).
 3. **Real-time safety.** Code reachable from the audio callback never allocates, frees, locks,
    logs or does I/O, and blocks only to wait for a plug-in host's answer within the block's
    deadline (ADR 0006 › 4). Hand it data through lock-free queues (`rtrb`) and swap whole graphs.
@@ -51,7 +52,10 @@ describe a file. Read only the ones that match your task.
    instruments and MIDI effects are native code, never `.sd` graphs, with a panel from the
    `device-sdk` UI system: the generated parameter list or a layout
    ([ADR 0021](docs/decisions/0021-device-graph-files.md) › Amendment: device panels). Their DSP
-   comes from `crates/dsp`, where missing DSP is added so each block exists once.
+   comes from `crates/dsp`, where missing DSP is added so each block exists once. The
+   bowed-string devices are the exception: their Spectral engine is the vendored
+   LGPL-2.1-or-later synth adapted by `crates/strings-fft` ([ADR 0004](docs/decisions/0004-built-in-devices.md) ›
+   Amendment: bowed-string engine crates).
 9. **Other DAWs are named only where a format is handled:** format crates (`crates/als`), their
    tests, `docs/spec/`, `docs/decisions/` and the design brief. Comparisons with another product
    (how much of it Suhina covers, which of its features are missing) are not kept in this

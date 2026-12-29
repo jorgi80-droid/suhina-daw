@@ -39,6 +39,8 @@ pub enum PickField {
     DataFolder,
     /// Cabinet sounds folder (docs/spec/nam-amp-and-cab.md).
     IrFolder,
+    /// A Faust `.dsp` effect to add to the selected track.
+    FaustFile,
     /// The folder Copy to folder… copies samples into (`library.copyTo`, #865).
     CopyToFolder,
     /// A theme package or zip of themes to bring in (Settings › Themes › More › Import theme…).
@@ -47,6 +49,8 @@ pub enum PickField {
     MissingFile,
     /// A folder the missing files panel searches.
     MissingFolder,
+    /// A folder of one-note recordings an Instrument fits into one model (Fit folder…).
+    InstrumentFitFolder,
 }
 
 impl PickField {
@@ -60,6 +64,7 @@ impl PickField {
                 | Self::BackgroundImage
                 | Self::ThemePackage
                 | Self::MissingFile
+                | Self::FaustFile
         )
     }
 
@@ -80,10 +85,12 @@ impl PickField {
             Self::ThemesFolder => "Themes folder",
             Self::DataFolder => "Settings folder",
             Self::IrFolder => "Cabinet sounds folder",
+            Self::FaustFile => "Add a Faust device (.dsp)",
             Self::CopyToFolder => "Copy the samples to",
             Self::ThemePackage => "Import a theme",
             Self::MissingFile => "Locate the missing file",
             Self::MissingFolder => "Search a folder for the missing files",
+            Self::InstrumentFitFolder => "Fit a folder of one-note recordings",
         }
     }
 
@@ -94,8 +101,9 @@ impl PickField {
             Self::BackgroundImage => &["png", "jpg", "jpeg", "webp"],
             Self::ThemePackage => &["suhina", "zip", "css", "json"],
             Self::MissingFile => &["wav", "aif", "aiff", "flac", "mp3", "ogg", "oga", "mp4", "m4a"],
+            Self::FaustFile => &["dsp"],
             field if field.folder() => &[],
-            _ => &["suhina", "als", "flp", "zip"],
+            _ => &["suhina", "als", "flp", "dawproject", "zip"],
         }
     }
 
@@ -105,6 +113,7 @@ impl PickField {
             Self::ExportFile => "Audio",
             Self::BackgroundImage => "PNG image",
             Self::MissingFile => "Audio",
+            Self::FaustFile => "Faust DSP",
             _ => "Projects",
         }
     }

@@ -9,11 +9,11 @@ primary platform; Windows and macOS are supported.
 | M1 | **First sound:** offline renderer and the `.als` reader | done |
 | M2 | **Real-time playback:** audio output, `suhina-cli play` | done (verified on Windows) |
 | M3 | **Commands and agents:** command registry with undo; CLI and MCP server on the same commands | in progress: commands, undo, MCP, edits heard while playing, and saving projects in Suhina's own format (`.suhina`) work; more commands to come |
-| M4 | **Clip launching:** launch quantisation, scenes, stop buttons, follow actions | in progress: launching, scenes, stops, quantisation, follow actions, the metronome, launch modes, legato, per-clip quantisation and launch keys work; launching from live MIDI notes to come |
+| M4 | **Clip launching:** launch quantisation, scenes, stop buttons, follow actions | in progress: launching, scenes, stops, quantisation, follow actions, the metronome, launch modes, legato, per-clip quantisation, launch keys and launching from live MIDI notes work; reading the global quantisation from a Live Set to come |
 | M5 | **Audio playback:** imported audio clips with gain, transpose, warping and time-stretching | done (verified by ear on a heavily warped set) |
 | M6 | **Plug-ins:** CLAP and VST3 hosting, sandboxed out of process (AGENTS.md rule 5, ADR 0006), and projects with VST2 plug-ins opened through their VST3 versions | in progress: CLAP and VST3 plug-ins load, play in the app and in renders with latency compensation, keep their state and survive crashes in their own process; editors on Windows, Linux X11 and macOS (there in a window of their own); their parameters automated from lanes in the Arrangement view; still to do: Wayland editors ([#30](https://github.com/suhina-daw/suhina-daw/issues/30)) |
-| M7 | **More formats:** DAWproject import and export | not started |
-| M8 | **UI:** Launcher and Arrangement views on top of the commands; familiar workflow, Suhina's own look; installers (AppImage, deb, Flatpak, MSI) and signed macOS and Windows builds | in progress: Launcher and Arrangement views, browser, sample map, settings, themes and a nightly build work; installers and signed builds to come ([#180](https://github.com/suhina-daw/suhina-daw/issues/180)) |
+| M7 | **More formats:** DAWproject import and export | import and export work: tracks, channels, clips, notes, audio with warps, scenes, markers, automation and plug-in state; the format's generic devices come in as placeholders ([spec](docs/spec/dawproject-format.md)) |
+| M8 | **UI:** Launcher and Arrangement views on top of the commands; familiar workflow, Suhina's own look; installers (AppImage, deb, Flatpak, a Windows setup, a macOS disk image) and signed macOS and Windows builds | in progress: Launcher and Arrangement views, browser, sample map, settings, themes, a nightly build and installers (a Windows setup, a macOS disk image, a deb, an AppImage and a Flatpak) work; signed builds and Suhina on Flathub to come ([#627](https://github.com/suhina-daw/suhina-daw/issues/627) for Windows, [#800](https://github.com/suhina-daw/suhina-daw/issues/800) for macOS) |
 
 What Suhina aims at, what it leaves out and the order the missing parts are built in:
 [ADR 0016](docs/decisions/0016-scope.md) (proposed). The README's status figure shows how much of
@@ -38,7 +38,6 @@ The gaps that matter most, in the order [ADR 0016](docs/decisions/0016-scope.md)
    locators ([#99](https://github.com/suhina-daw/suhina-daw/issues/99)).
 6. **EQ and filter**, then bus compressor and a modulation delay (see the devices below; the delay
    and reverb are done).
-7. **Launching from live MIDI notes** (the rest of M4, [#264](https://github.com/suhina-daw/suhina-daw/issues/264)).
 
 Finishing what is in flight (M3's commands, M6's automation and editors, M7, M8's installers and
 detail area) goes alongside this list, not after it.
@@ -65,10 +64,10 @@ its copyright notices kept and credited in [`ATTRIBUTION.md`](ATTRIBUTION.md).
   type, name and on/off state (its parameters are not kept yet);
   then an approximate mapping to an open-source plug-in over CLAP; then a Suhina device for the
   most used ones. Which stored device lands in which Suhina device, and how each mapping is learnt
-  and tested: [`docs/spec/device-import.md`](docs/spec/device-import.md). The sampler and drum
-  sampler as import targets: [#101](https://github.com/suhina-daw/suhina-daw/issues/101).
+  and tested: [`docs/spec/device-import.md`](docs/spec/device-import.md). The sampler and drum kit
+  as import targets: [#101](https://github.com/suhina-daw/suhina-daw/issues/101).
 - **Order:** EQ and filter first, then bus compressor and the modulation delay (the delay and
-  reverb are done, and multiband dynamics); saturation, the sampler and drum sampler later
+  reverb are done, and multiband dynamics); saturation and the sampler later
   ([ADR 0016](docs/decisions/0016-scope.md)).
 
 ### The devices
@@ -80,6 +79,7 @@ exists in `devices/`, passes its tests and runs in track chains.
 | Suhina device | DSP from | Status |
 |---|---|---|
 | utility, auto-pan | own | done |
+| LFO and parameter modulation: an LFO effect with eight mapping slots driving parameters of built-in, .sd and hosted plug-in devices on the same track ([spec](docs/spec/lfo.md)) | own | done |
 | three-band DJ EQ with kills | own crossovers (Linkwitz-Riley) | done |
 | vinyl distortion | own, oversampled | done |
 | overdrive | own, oversampled | done |
@@ -100,9 +100,13 @@ exists in `devices/`, passes its tests and runs in track chains.
 | filter | own (`dsp` filters) | planned |
 | FM synth: six operators, 43 algorithms, waveforms and drawn partials, DX7 and time envelopes, filter and shaper, two LFOs, modulation matrix, spread, randomizer ([spec](docs/spec/fm-synth.md)) | MSFA (Apache-2.0) via Dexed, own parts around it | done; import from Live Sets planned |
 | wavetable synth | Vital (GPL-3.0), under its own name | planned |
-| subtractive synth | own, Surge XT (GPL-3.0) for reference | planned |
+| Subtractive: two band-limited oscillators and a sub oscillator with waveform-specific Shape and noise, switchable low-pass, 24 dB low-pass, high-pass, band-pass and notch filters with a response graph and gain-staged saturation, two envelopes with a cycling Envelope 2, two nine-shape LFOs, local modulation slots and a three-row matrix, Poly/Mono/Stereo/Unison voice modes, Variation and per-note expression ([spec](docs/spec/subtractive.md)) | own | done |
 | sampler | own | single-source Simple/Grain instrument, SDK panel, source loading and recording, tempo-synchronised sample Warp with six selectable modes and automatically initialized, editable source BPM |
-| drum sampler | own | planned |
+| drum kit: 128 pads in eight banks, each a device chain with its own note, velocity range and choke group, shown as a scrollable pad grid ([spec](docs/spec/drum-kit.md)) | own, on device groups | done |
+| Violin: a bowed-string instrument powered by the vendored Spectral FFT engine, always-on simple four-voice polyphony, with 15 parameters (Sounding Point, Bow Noise, Vibrato Depth, Bow Lift / Decay, Mute, Pizzicato, Articulation, Harmonic, Expression CC, Pan, Volume, Mic Blend, Room, Finish, Room / Finish), optional room/finish stage, expressive MIDI and compact/expanded SDK panels ([spec](docs/spec/violin.md)) | own (spectral engine vendored from Viola Ex Machina, LGPL-2.1-or-later) | done |
+| Cello: the shared 15-parameter Spectral bowed-string instrument for C2/G2/D3/A3 strings, always-on simple four-voice polyphony, cello defaults and compact/expanded SDK panels ([spec](docs/spec/cello.md)) | own (spectral engine vendored from Viola Ex Machina, LGPL-2.1-or-later) | done |
+| Viola: the shared 15-parameter Spectral bowed-string instrument for C3/G3/D4/A4 strings, always-on simple four-voice polyphony, viola defaults and compact/expanded SDK panels ([spec](docs/spec/viola.md)) | own (spectral engine vendored from Viola Ex Machina, LGPL-2.1-or-later) | done |
+| Double Bass: the shared 15-parameter Spectral bowed-string instrument for its C1–G4 range, always-on simple four-voice polyphony, bass defaults and compact/expanded SDK panels ([spec](docs/spec/double-bass.md)) | own (spectral engine vendored from Viola Ex Machina, LGPL-2.1-or-later) | done |
 | physical-modelling synth | Mutable Instruments Rings and Elements (MIT) | planned |
 
 ## Audio to MIDI
@@ -111,14 +115,14 @@ Turning audio into something playable from MIDI, offline (not on the audio threa
 command with undo. Behaviour, detectors and tests: [`docs/spec/audio-to-midi.md`](docs/spec/audio-to-midi.md).
 
 - **Goals:** slice an audio clip to a new MIDI track (one slice per pad of a sampler or drum
-  sampler); convert drums, bass, melody and chords to MIDI with four narrow detectors rather than
+  kit); convert drums, bass, melody and chords to MIDI with four narrow detectors rather than
   one that writes every note of a mix; snap results to the project's tempo, warp grid and key.
 - **Stem separation** before detecting is the largest single gain in quality, and is also offered
   on its own, as separating stems to new audio tracks
   ([#146](https://github.com/suhina-daw/suhina-daw/issues/146), [spec](docs/spec/stem-separation.md);
   the pipeline around a model and a test backend exist in `crates/separation`).
-- **Order:** after the sampler and drum sampler exist; slicing first (smallest), then drums, bass,
-  melody and chords, then stem separation. An ADR comes before the detectors.
+- **Order:** after the sampler's zones and the drum kit exist; slicing first (smallest), then
+  drums, bass, melody and chords, then stem separation. An ADR comes before the detectors.
 
 ## Later, not ordered
 
@@ -396,6 +400,63 @@ refused or suspended, never by losing its edits.
   while it is open the compact panel lists the bands. Eight stock presets ship with it. Projects
   saved with the old two curves, or with the old fixed cuts, load with the same sound.
 
+- **DAWproject import and export:** open a `.dawproject` file and save a copy as one — tracks and channels, arrangement and launcher clips, notes, audio with warp markers, markers, tempo and time-signature changes, channel and device automation, scenes, and VST2, VST3 and CLAP state; audio and state travel inside the package, and what the format cannot hold is listed after the open or save.
+
+- A Launchkey 61 MK4 surface program ships with Suhina: its 2x8 pads launch clips and show their
+  state, Shift + the DAW pad opens the selected clip's 16-step sequencer in the piano roll (chord
+  entry from the keyboard, Shift + step note editing, Function copy/paste, doubling and grid, and
+  a Scene Launch clip-select page), and Drum mode takes the DAW Drum layout, lights the pads in
+  the selected track's color, and plays and records through the armed instrument. The faders mix
+  and the ninth is Main; the fader buttons arm and select; the encoders follow the selected
+  device's dials, switches and lists, the mixer, the sends (making a missing send) or the
+  Arrangement transport (scrub, both zooms, loop points, markers and tempo); the transport and
+  workflow buttons run the session, including a view-aware Record, Capture MIDI with sustained
+  notes, Quantise, pause and a double-Stop; the project's scale root and type go to the device;
+  the screen names the track, the encoder, the fader, the bank, the device and the pad mode; and
+  the Launcher outlines the 8x2 window the pads see. The script enters the controller's DAW mode
+  and leaves it on quit.
+
+- **Subtractive** is a built-in subtractive synthesizer: two band-limited oscillators, a sub
+  oscillator with waveform-specific Shape and noise, filter routing and low-pass, 24 dB low-pass,
+  high-pass, band-pass and notch modes with a live response graph and gain-staged saturation, two
+  ADSR envelopes with a cycling Envelope 2, two nine-shape LFOs with On toggles, local modulation
+  slots and a three-row matrix, Poly/Mono/Stereo/Unison voice modes, per-voice Variation, loudness
+  compensation, identified per-note expression, a compact panel with a live peak meter, a full
+  expanded editor with per-device controller parameter mapping, and five stock presets.
+
+- User presets can be deleted from the browser and the quick-add palette: a right-click offers **Delete**, which asks once and names the preset before moving the `.preset.suhina` file and the collected `.assets` folder beside it to the system Trash; the preset's pin, recent places and tags are forgotten, while stock presets, `.syx` banks and presets in added folders are left alone.
+
+- A plug-in's generated panel has **Configure**, a parameter manager in the plug-in manager's
+  style: a library sidebar and search, a table of every parameter its plug-in offers, and a
+  detail panel for the one picked, which its title row drags about the window. A parameter can
+  be hidden from the panel or shown again (the heading check box does it for every filtered
+  row at once), and each continuous one drawn as a native knob or a slider; the choices are
+  saved with the project, and a hidden parameter keeps its value and automation.
+
+- A preset file loads into a running plug-in with `device.loadPreset`: a VST3 preset (`.vstpreset`) saved
+  from that plug-in, or a VST2 program or bank (`.fxp`, `.fxb`). An attached agent is told to look at the
+  person's samples, presets and plug-ins before it picks a built-in sound.
+- Plug-ins' preset files (`.fxp`, `.fxb`, `.vstpreset`) are listed under Presets in the browser; one
+  dragged there or from the file manager to a track or to the empty area adds the plug-in it is for,
+  starting on the preset. Where two installed plug-ins open a type, the plug-in manager says which
+  one does, a VST3 by default.
+- Serum 2 VST3 loads `.SerumPreset` files directly from the browser or with `device.loadPreset`
+  without moving the pointer or requiring an open plug-in window.
+- A folder of the browser is kept for all files, for samples or for presets, chosen when it is added
+  and in its right-click menu: a folder of presets keeps a plug-in's own audio files out of the
+  sample search and the sample map.
+- An audio clip is cut at its note starts with `clip.splitAtTransients`, in one undo step; `clip.transients`
+  lists them and `clip.warpMarkers` reads a clip's warp markers, both without changing anything.
+- An approved agent can request up to four seconds of audio with `audio_listen` when sharing is
+  enabled. Recent playback comes from the main output without rendering the project again.
+  `audio.analyze` measures audio locally even when sharing is off.
+- The read-only MCP tool `agent_knowledge` finds the built-in music guides and draft patterns.
+
+- **Cello:** a bowed cello powered by the vendored Spectral FFT engine: C2/G2/D3/A3 strings, always-on simple four-voice polyphony, the shared 15 Spectral parameters, compact and expanded panels ([spec](https://github.com/suhina-daw/suhina-daw/blob/next/docs/spec/cello.md)).
+- **Double Bass:** a bowed double bass powered by the vendored Spectral FFT engine for its C1–G4 range, always-on simple four-voice polyphony, the shared 15 Spectral parameters, compact and expanded panels ([spec](https://github.com/suhina-daw/suhina-daw/blob/next/docs/spec/double-bass.md)).
+- **Viola:** a bowed viola powered by the vendored Spectral FFT engine: C3/G3/D4/A4 strings, always-on simple four-voice polyphony, the shared 15 Spectral parameters, compact and expanded panels ([spec](https://github.com/suhina-daw/suhina-daw/blob/next/docs/spec/viola.md)).
+- **Violin:** a bowed violin powered by the vendored Spectral FFT engine: always-on simple four-voice polyphony, Sounding Point, Bow Noise, Vibrato Depth, Bow Lift / Decay, Mute, Pizzicato, Articulation, Harmonic, Expression CC, Pan, Volume, Mic Blend, Room, Finish and Room / Finish ([spec](https://github.com/suhina-daw/suhina-daw/blob/next/docs/spec/violin.md)).
+
 ### M0 Foundation
 - Rust workspace, GPL-3.0-or-later, CI (fmt, clippy `-D warnings`, tests) on Linux, Windows and
   macOS for every change; macOS does not block merging yet.
@@ -453,9 +514,10 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
 - anything not understood yet is skipped with a warning; the project still opens
 
 - arrangement automation: the envelopes of tracks and the main track on volume, pan and track
-  on/off, on the parameters of the format's own devices Suhina has a counterpart for, and on a
-  rack's first eight macros come in as lanes, with their curves and jumps; a send's, a device
-  switch's and a plug-in parameter's envelopes are named in a warning (format spec › Automation)
+  on/off, on the parameters of the format's own devices Suhina has a counterpart for (its sample
+  players too), on a rack's first eight macros and on hosted plug-ins' parameters come in as
+  lanes, with their curves and jumps; a send's, a device switch's and the envelopes of VST3
+  parameters stored in a range of the plug-in's own are named in a warning (format spec › Automation)
 
 - an audio clip's warp mode: each of the format's six modes comes in as Suhina's stretch mode for
   the same purpose, on clips and on a sampler's sample; a clip also takes the settings of its mode
@@ -528,6 +590,54 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   Settings retain each input's zones and bend ranges. Expression recording and editable curves
   remain separate work; unsupported instrument chains use ordinary-note compatibility.
 
+- Drum kits play: `device.addDrumKit` adds 128 pads, one for each MIDI key, in eight scrollable banks of
+  sixteen; each pad is a chain with a Sampler at its note; a pad plays only its key and velocity range, a choke group cuts the other
+  pads in it, and a sample dropped on a pad fills its Sampler with the pad's note and one-shot
+  playback in one undo step, and a map selection fills the pads from the one dropped on.
+  `pad.loadSample`, `pad.clear`, `pad.move`, `pad.copy`, `pad.swap` and `pad.layer` edit a pad's
+  chain, and `pad.setNote`, `pad.setVelocityRange`, `pad.setChoke` and `pad.setOutNote` change a
+  pad's trigger key, velocity range, choke group and outgoing instrument note, and `branch.rename`,
+  `branch.setVolume`, `branch.setPan`, `branch.setMute` and `branch.setSolo`
+  work on a pad as on any branch. Pads drag to move, copy, swap or (Alt/Option-drag) layer onto
+  another pad in a nested instrument group, take MIDI effects before their instrument and
+  instrument and effect drops, edit their trigger note and velocity range in the pad menu, clear
+  in one step, send post-fader to up to four shared effect returns (`pad.addReturn`, `pad.setSend`)
+  that hold built-in, `.sd`, Faust and plug-in effects,
+  and are mixed in a pad mixer that opens beside the pads, with names, levels, pan, mute, solo and
+  sends; the panel keeps every device's height, and each pad has a play button that sounds it
+  without picking it. A pad
+  can audition a replacement sample before accepting it as one undo step, and empty pads are
+  skipped by the audio engine. A kit saves as a preset from its panel and comes back from the
+  browser under **Instruments › Drum Kit**, samples, returns, sends and outgoing notes all; the
+  row is also in search and quick-add, and a drop on empty track space makes a MIDI track with the
+  default kit. Optional MIDI pad-controller bank sync and live MIDI pad follow are off by default
+  under Settings › MIDI ([spec](docs/spec/drum-kit.md)).
+
+- A device group's eight macros move the parameters mapped to them: right-click a parameter of a
+  device inside a group and pick **Map to macro ▸ Macro 1 … 8**, and the group's panel shows its
+  row of macro knobs; turning one sets each mapped parameter over its range, heard at once and
+  saved with the project. A mapped parameter is marked and follows only its macro; a nested
+  group's macro can be mapped by the outer group's, and plug-in parameters can be mapped while the
+  plug-in runs. Loading a sample or changing a pad's note refuses with the macro named when it
+  would overwrite a mapped parameter (`docs/spec/device-groups.md` › Macros). Commands: `macro.map`,
+  `macro.unmap`, `macro.rename`, `macro.list`, and `device.setParam` on `macro.1` … `macro.8`.
+
+- Instrument's modal source can play experimental **bar and tine bodies**: Marimba, Vibraphone,
+  Xylophone and Glockenspiel bars and a plucked Kalimba tine. Bars have per-note tuned modes with
+  wood or metal decay, a tube resonator under the marimba, xylophone and vibraphone bars, strike
+  position on free-free bar mode shapes, and a mallet whose hardness, weight and velocity set the
+  contact time and the knock of its head, so harder and faster strokes sound brighter. The tine has
+  clamped-free modes, starts from a pluck and rings into a small box resonance. Tuning, Ring and
+  Torsion shape the chosen body on an Advanced page. The Model page shows the sound itself: silk
+  ribbons of very fine dots that flow behind the controls and swell, raise a ribbon per mode and
+  throw sparks as notes play, from the Instrument's live mode energies, around one large Hardness
+  dial. A key is one bar, so a roll strikes the same ringing bar again instead of
+  stacking voices; bars spread across the stereo image by key. The vibraphone motor and damper
+  pedal, and calibration against recordings, are not done yet.
+- The experimental **Instrument** can adopt bounded modal profiles as a single undoable edit.
+  Stored resonances become its playable sound, shaped by the same Model controls, and survive
+  project save/reopen without refitting. The original model revision keeps its existing sound.
+
 ### M3 Commands and agents (in progress)
 - Every edit is a command with an id, typed parameters and one undo step; failed or invalid edits
   leave the project unchanged ([ADR 0002](docs/decisions/0002-commands.md)).
@@ -539,8 +649,9 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
 - `suhina-cli mcp` serves them to agents over the Model Context Protocol, with file access
   only below granted roots ([`docs/mcp.md`](docs/mcp.md)).
 - `suhina-cli mcp --attach` lets an agent work on the projects open in the running app, once the
-  person turns it on in Settings and allows the connection: its edits show in the window at once
-  and undo with Ctrl+Z; starting a build that is running opens the project there as a tab
+  person turns it on in Settings and allows the connection (optionally remembering the decision
+  until the last project closes or is replaced, or Suhina quits): its edits show in the window at once and undo
+  with Ctrl+Z; starting a build that is running opens the project there as a tab
   ([ADR 0028](docs/decisions/0028-mcp-in-the-running-app.md)).
 - Edits and undo/redo are heard by a playing engine from its next audio block, without a gap:
   a new graph is swapped in at an exact frame and playing clips carry on; device parameters go
@@ -633,12 +744,13 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   release of a slot's launch button; in the Launcher view a slot launches as the mouse button goes
   down, and right-clicking a clip sets its launch settings
   ([spec](docs/spec/clip-launching.md#launch-settings)).
-- Computer keys launch slots, scenes and stop buttons: Ctrl+M or **Map** in the title bar maps
-  the next key to the clicked control, and a key down and up are the press and release, so gate
-  and repeat clips play from the keyboard. `mapping.add` maps MIDI notes too, kept in the
-  project's controller mappings; playing them waits for MIDI input
-  ([spec](docs/spec/clip-launching.md#launching-from-keys-and-notes)).
-- Still to do: launching from live MIDI notes, fades on launched clips
+- Computer keys and a MIDI controller's pads and keys launch slots, scenes and stop buttons:
+  Ctrl+M or **Map** in the title bar maps the next key or MIDI note to the clicked control, and
+  a key or note down and up are the press and release, so gate and repeat clips play from the
+  keyboard or the pads. A mapped note launches and does not also play the armed tracks; pads
+  launch in either view. The mappings are kept in the project's controller mappings
+  (`mapping.add`) ([spec](docs/spec/clip-launching.md#launching-from-keys-and-notes)).
+- Still to do: fades on launched clips
   ([#104](https://github.com/suhina-daw/suhina-daw/issues/104)), reading the global
   quantisation from a Live Set, and checking the behaviour marked as hypotheses in the spec
   against Live.
@@ -674,6 +786,16 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   `suhina.subscribe` calls run Suhina's commands on the open project, undo included. The
   Settings › Extensions panel and permission enforcement wait.
 
+- The shipped APC40 MkII surface program: its clip pads blink between bright and dark green
+  while playing, blink yellow while queued and blink red while recording; Stop All Clips, the
+  scene buttons and the track
+  Stop/Activator/Solo/Arm/Select buttons work; the faders follow the window's volume fader law;
+  return tracks take the rightmost strips and the strips follow moved tracks; Bank makes the Bank
+  Select arrows jump eight tracks
+  or five scenes, Shift+Bank holds the parameter bank, and Shift gives the pad overview, global
+  quantisation, the eight device banks and a return to 1.1.1; the Detail View and Clip/Device
+  View LEDs follow the window.
+
 ### M5 Audio (done)
 - Audio files (WAV, AIFF, FLAC, MP3, Ogg Vorbis) are decoded in parallel when a set opens.
 - Audio clips play with clip gain, transpose, loops and, on the arrangement, fades (launched
@@ -689,6 +811,9 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
 - Later, not needed for M5: launched clips stretched ahead too; formant shifting for transposed
   vocals. Warp modes other than re-pitch share one stretcher today; separate algorithms per mode,
   and Rubber Band for a high-quality mode if a listening test shows it is worth it.
+
+- Reverse an audio clip from its menu in the Arrangement or the clip panel's Reverse switch, and
+  again to play it forwards.
 
 ### M6 Plug-ins (in progress)
 - CLAP and VST3 plug-ins run in `suhina-plugin-host` processes, never in Suhina's: by
@@ -801,6 +926,32 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   frozen tracks), and rendered again when one is missing. Exports play them too (`track.freeze`,
   `track.unfreeze`; `docs/spec/track-freeze.md`).
 
+- **Audio Units** on macOS load, play and render out of process: AUv2 through its AudioToolbox
+  properties and Cocoa view, AUv3 through `AUAudioUnit`'s asynchronous instantiation, render
+  block, parameter tree and view controller. Both keep their state, open their editors in
+  resizable windows, report parameter moves made in them, follow transport, tempo, beat, bar and
+  loop, hear notes and controllers as instruments or music effects, take a sidechain key on
+  their auxiliary input buses and restart when their latency changes; scans find them through
+  the system registry, list the processors each is built for, show where its bundle is
+  installed, and Settings › Plug-ins lists and switches the AU component folders.
+
+- **Faust devices:** drop a `.dsp` file on a track, choose **File › Add Faust device…** (Ctrl+Shift+F),
+  a track's or clip's right-click menu, or add one with `device.addFaust`; the sandboxed host compiles it with faust-rs. An effect exposes its
+  interface's parameters, and one that declares `role "instrument"` plays the track's notes with
+  polyphonic voices, their velocity, and per-note pitch, pressure and timbre from an MPE
+  controller. Its declared name, author, version, license, copyright and description are shown in
+  the source editor, and its name names the device. The release ships the licensed subset of the Faust
+  libraries, so `import("stdfaust.lib")`, `all.lib` and `sf.lib` work without a Faust install; its
+  menu opens the `.dsp` in a highlighted source editor that reloads it, and **Collect and save**
+  copies the source (not files it imports locally) into the project's folder.
+
+- **Mono and stereo plug-ins** appear as `(Mono)` and `(Stereo)` when two builds of the same
+  product share a name. Adding by name prefers stereo. If both VST2 builds open the same
+  `.fxp` or `.fxb`, Suhina prefers stereo unless you choose another opener in the plug-in manager.
+  A project remembers which VST2 build you chose even when the two share an id.
+  Scan again to pick up the input counts of VST2
+  effects already in the catalog (#1816).
+
 ### M8 UI (in progress)
 - `suhina` opens a Live Set (as an argument, or dropped on the window) or `--demo`, plays it
   stopped on the output chosen in Settings › Audio and shows the **Launcher view**: tracks as
@@ -871,8 +1022,11 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   −0.3 dBFS and an overwrite question ([spec](docs/spec/export.md)). The same `project.export`
   command serves the MCP server and scripts, and adds a range and tail, and a source (one node
   of the track tree), which the command line reaches with `suhina-cli render --source` too. One
-  export runs at a time — a second is refused — and the export reads the running plug-ins'
-  state as it is heard, without changing anything in the project.
+  export runs at a time — a second is refused — while its dialog shows a progress bar, with
+  Cancel (stopping the render or encode without leaving a partial file) and Continue in
+  background (closing the dialog while the export keeps going, and reopening it shows the
+  progress again). The export reads the running plug-ins' state as it is heard, without changing
+  anything in the project.
 - A change made only in a plug-in's editor counts as an unsaved change: the dot appears within
   about a minute, and closing or quitting asks whether to save it.
 - The **browser** (Ctrl+B shows and hides it, left or right of the view): search (Ctrl+F),
@@ -1429,4 +1583,67 @@ From Live Sets we authored ourselves in Live 12.4 ([format spec](docs/spec/als-f
   the same block, a muted track sends no new notes, and a stop or a change ends every note it
   held (`track.setMidiOutput`, `docs/spec/midi-output.md`). MIDI clock
   and CC automation out are still to come.
+
+- **Installers** beside each package (ADR 0042, `docs/releasing.md` › Installers): a Windows
+  setup that installs for the user alone into `%LOCALAPPDATA%\Programs\Suhina`, or for all users
+  into Program Files, or into a folder of your choice, with a start menu entry and an
+  uninstaller (where Suhina cannot write, an update runs the new setup at the restart), a macOS disk image to drag `Suhina.app` to Applications, and for
+  Linux a deb, an AppImage and a Flatpak. Each but the AppImage registers the `.suhina` type:
+  projects show Suhina's icon and open in Suhina, from Finder too. `suhina.exe` has Suhina's icon.
+  A newer deb or Flatpak is installed by hand, the same way; an AppImage updates itself from inside
+  Suhina.
+
+- **The project's default scale in the control bar** ([#1867](https://github.com/suhina-daw/suhina-daw/issues/1867)):
+  the **Scale** field after the time signature shows the active project's default scale ("C major",
+  "F# blues" or *No scale*). A click opens **Root** and **Mode** submenus and **No scale**; each
+  pick runs `project.setDefaultScale`, one undo step, and each project tab keeps its own. New MIDI
+  clips take it and control surfaces sync to it; a clip's own Scale and Settings' **Default scale**
+  are apart from it.
+
+- Clips of one audio track can play through different ARA plug-ins (one clip in a pitch editor,
+  the next in a pitch corrector's ARA mode): an audio clip's menu has **ARA ›**, which lists every
+  installed plug-in that edits clips and plays the clip through the one picked, and each such
+  plug-in is a clip host of its own at the front of the chain. A track with clip hosts shows
+  **ARA** and **Devices** tabs on the device area's left edge, and `device.setAra` turns a plug-in
+  in the chain into a clip host and back, its ARA edits kept.
+
+- Built-in LFO effect with seven waveforms, free or tempo-synced rate, depth, offset, phase, delay, attack, smoothing, jitter, hold, retrigger and a live scrolling scope, plus eight mapping slots driving continuous and whole-number parameters of built-in, `.sd` and hosted plug-in devices on the same track additively over base and automation values, with live effective readouts, map mode and the `lfo.map`, `lfo.unmap`, `lfo.setRange` and `lfo.list` commands (spec: `docs/spec/lfo.md`).
+
+- **Device controls with no effect are dimmed:** a device panel can mark a control inactive while
+  the device's other settings leave it nothing to do (`active_when` in the SDK, `.sd` version 7);
+  it is drawn dimmed, its tooltip says why, and it still takes edits so a value can be prepared.
+- Instrument's Hold style Recording carries a held note on with grains of its own held part
+  instead of the fitted model: the same Fit hold keeps every partial's level and stereo phase, the
+  pitch and the bow or breath noise from the loop region, and Continue plays them back in 250 ms
+  grains chosen where the pitch curve runs on and the vibrato is alive, so the held note keeps
+  the recording's stereo image, vibrato and attack. Width and Vibrato depth apply; notes away from
+  the root keep the body's spectral envelope.
+- Instrument holds a bowed, blown or sung note past the end of its recording: Fit hold measures
+  the loop region's pitch, vibrato, every partial's level and roughness, its noise and its stereo
+  image, and Sample playback Continue plays the recording up to there and carries the note on with
+  new material of the same kind for as long as the key is held, back into the recording's own
+  release on note-off. Width, Vibrato depth, Vibrato rate and Hold morph (toward another
+  Instrument's continuation) shape it; notes away from the root keep the body's spectral envelope.
+- Instrument can fit an experimental model from an isolated decaying or held sample: up to 64
+  resonances with their phases, fast-then-slow decays and beating partners, plus the attack the
+  resonances do not explain, at the sample's own level. Accept it as one undoable edit, then
+  **Add to model** recordings of other notes, velocities or instruments: notes in between fuse
+  the recordings' resonances in parameter space. **Fit folder…** fits a folder of one-note
+  recordings at once, files of one note as velocity layers. **Play original** and **Play
+  fitted** compare the fit with its source at one level, with a spectral distance. The model
+  stays editable with the body
+  controls and reopens without fitting; the source sample is retained. Room and microphone are
+  not separated, and calibrated realism across notes and dynamics is not established.
+- **Instrument sample analysis** — the expanded Sample page can analyze an imported isolated
+  note locally, propose its root key and show the residual tuning, or, for a loop or phrase,
+  propose the tonic of its key (with a close alternative key shown) and the loop's tuning.
+  Keys are shown as note names. Inspect or correct the key before accepting one undoable
+  change; cancellation and stale results leave playback alone.
+- Instrument fits held sounds too: a bowed, blown or sung sample (cello, violin, flute, voice,
+  organ) keeps its vibrato (measured, then removed before fitting so its partials are found), the
+  swell of each partial, partial levels that follow the vibrato, a band noise layer for bow or
+  breath noise while the key is held, a measured release, and a spectral envelope that stays in
+  Hz so notes far from the sample's key do not sound like a smaller instrument. The fit report
+  names the vibrato, noise and release it found. It reproduces measured statistics of one
+  recording, not a physical bowing or breath model.
 

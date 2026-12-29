@@ -27,6 +27,7 @@
 //! after a crash reads, `project.autosave`; spec (`docs/spec/backups.md`)).
 
 mod ara;
+mod ara_render;
 pub mod audio;
 mod audio_timing;
 mod automation;
@@ -34,7 +35,9 @@ mod automation_fit;
 mod automation_range;
 pub mod backup;
 mod blank;
+mod capture;
 mod clip_ara;
+pub use ara_render::{AraCache, AraCapture, AraRender, AraRenderJob};
 mod clip_audio;
 mod clip_color;
 mod clip_edges;
@@ -48,6 +51,7 @@ mod device_files;
 mod device_groups;
 mod devices;
 mod editing;
+pub mod excerpt;
 mod execute;
 mod export;
 pub mod extensions;
@@ -57,17 +61,25 @@ mod freeze;
 mod freeze_cache;
 mod freeze_lock;
 mod freeze_render;
+mod group_presets;
 mod history;
+mod instrument_analysis;
+mod instrument_folder;
+mod instrument_presets;
+pub(crate) mod instrument_profile;
 mod lane_layout;
 mod launch;
 mod library;
 mod live_input;
+mod macros;
 mod mapping;
 mod meters;
 mod metronome_sounds;
 mod midi;
+mod modulation;
 mod mpe_config;
 mod named;
+mod note_expression;
 mod note_tools;
 mod notes;
 mod player;
@@ -82,6 +94,10 @@ mod range;
 mod record_writer;
 mod recording;
 mod relink;
+pub use instrument_presets::{InstrumentPresetReference, instrument_preset_references};
+mod reverse;
+pub use reverse::{REVERSED_FOLDER, is_reversed};
+mod sample_audition;
 mod scales;
 mod selection;
 mod sends;
@@ -98,6 +114,7 @@ mod zipped;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use suhina_engine::Quantization;
 use suhina_model::{Project, TrackId};
@@ -112,19 +129,30 @@ pub use commands::{
     parse_quantization,
 };
 pub use demo::{demo_project, grouped_project};
-pub use devices::{VALUE_EDITS, reads_a_key};
-pub use export::{ExportData, ExportGather, export_from};
+pub use devices::{VALUE_EDITS, faust_instrument, reads_a_key};
+pub use export::{
+    EXPORT_CANCELLED, ExportData, ExportGather, ExportProgress, ExportProgressSnapshot, ExportStage, export_from,
+    export_from_with_progress,
+};
 pub use files::stage_and_rename;
 pub use files::{MAX_FILES, file_tempo};
 pub use freeze::FreezeState;
 pub use freeze_render::FrozenFiles;
+pub use group_presets::{group_preset_audio_files, group_preset_sample_files};
+pub use instrument_analysis::{AnalysisKind, AnalysisPhase, AnalysisView, ContinuationSummary};
+pub use instrument_folder::{FileOutcome as FolderFileOutcome, FolderFile, FolderReport, folder_audio_files};
 pub use library::{
-    Category, Found, PreparedSearch, file_info, library_commands, prepare_search, search_items, user_presets,
+    Category, Found, PreparedSearch, UserPreset, file_info, library_commands, prepare_search, search_items,
+    user_preset, user_presets,
 };
 pub use mapping::{MAX_MAPPINGS, mapped_command, target_exists};
 pub use metronome_sounds::{MetronomeState, library_folder as metronome_folder};
-pub use midi::{LiveInput, MidiOut, MidiSystem, RawSink, midi_commands};
+pub use midi::{
+    LiveInput, MappedNote, MappedWaker, MidiOut, MidiSystem, ObservedMidi, PAD_CONTROLLER_NOTES, PadBankKeys, RawSink,
+    midi_commands,
+};
 pub use mpe_config::{MpeConfig, MpeMode};
+pub use note_expression::{Lfo, Wave as LfoWave};
 pub use notes::{MAX_NOTES_PER_CLIP, MAX_NOTES_PER_COMMAND, midi_velocity};
 pub use player::{OutputHandle, Player};
 pub use plugins::{device_plugin, plugin_commands};
@@ -134,13 +162,19 @@ pub use projects::{
     policy, project_commands,
 };
 pub use rack::{
-    BlockCounts, Hosted, OfflineDevice, OfflinePlugins, ParamTexts, PluginEnv, PluginProgress, PluginReport,
-    PluginStatus, ProcessGroup, Rack, START_TIMEOUT, is_instrument, plugin_group, start_offline, start_offline_device,
+    BlockCounts, Hosted, LoadedPlugin, OfflineDevice, OfflinePlugins, ParamTexts, PluginEnv, PluginProgress,
+    PluginReport, PluginStatus, ProcessGroup, Rack, START_TIMEOUT, is_instrument, plugin_group, start_offline,
+    start_offline_device,
 };
 pub use recording::{COUNT_IN_BARS, LiveTake, RECORDED_FOLDER};
 pub use relink::COLLECTED;
 pub use relink::{MAX_RELINK, search as find_candidates};
+pub use sample_audition::SampleReplacement;
 pub use soundmap::{scope_files, sound_map_commands};
+pub use suhina_instrument_analysis::Outcome as SampleAnalysisOutcome;
+pub use suhina_instrument_analysis::modal::Engine as ModalFitEngine;
+pub use suhina_instrument_analysis::modal::Outcome as ModalFitOutcome;
+pub use suhina_instrument_analysis::{KeyCandidate as SampleKey, KeyMode as SampleKeyMode};
 pub use suhina_plugins::Placement;
 pub use suhina_project_file::{EXTENSION as PROJECT_EXTENSION, is_project_file};
 pub use track_kind::takes_any_kind;
@@ -150,6 +184,68 @@ pub use zipped::{ZippedProject, default_extract_folder, extract_zipped_project, 
 /// session, the app, the CLI and the MCP server build (#1147). The engine knows no device itself.
 pub fn devices() -> suhina_engine::Devices {
     suhina_device_registry::factory()
+}
+
+/// The exact file `project.save` writes for `path` (absent means the project's own `.suhina`
+/// file) and an optional explicit `format`, and the format it writes. The command and the MCP
+/// confinement share this, so the file confinement checks is the file the writer replaces.
+pub fn save_destination(
+    source: Option<&Path>,
+    path: Option<&str>,
+    format: Option<&str>,
+) -> Result<(PathBuf, &'static str), String> {
+    let explicit = match format {
+        None => None,
+        Some(format) if !format.trim().is_empty() => match format.trim().to_ascii_lowercase().as_str() {
+            "suhina" => Some("suhina"),
+            "dawproject" => Some("dawproject"),
+            _ => return Err("format must be suhina or dawproject".into()),
+        },
+        Some(_) => return Err("format must be suhina or dawproject".into()),
+    };
+    let given = path.filter(|path| !path.trim().is_empty());
+    let defaulted = given.is_none();
+    let mut path = match given {
+        Some(path) => PathBuf::from(path.trim()),
+        None => match source {
+            Some(source) if is_project_file(source) => source.to_path_buf(),
+            _ => return Err("the project has no .suhina file yet; give a path to save it to".into()),
+        },
+    };
+    let extension = path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase);
+    let format = match explicit {
+        Some("suhina") if extension.as_deref() == Some("dawproject") => {
+            return Err("a .dawproject path needs format dawproject".into());
+        }
+        Some(format) => format,
+        // A .dawproject suffix picks the format; every other suffix, including one that only
+        // looks like a format, keeps the Suhina default (`Song.v2` becomes `Song.v2.suhina`).
+        None if extension.as_deref() == Some("dawproject") => "dawproject",
+        None => "suhina",
+    };
+    if format == "dawproject" && extension.as_deref() != Some("dawproject") {
+        if defaulted && is_project_file(&path) {
+            // The project's own `Song.suhina` becomes `Song.dawproject`, not
+            // `Song.suhina.dawproject`.
+            path.set_extension("dawproject");
+        } else {
+            let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+            if name.is_empty() {
+                return Err("give the file a name".into());
+            }
+            name.push(".dawproject");
+            path.set_file_name(name);
+        }
+    } else if format == "suhina" && !is_project_file(&path) {
+        let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
+        if name.is_empty() {
+            return Err("give the project a file name".into());
+        }
+        name.push(".");
+        name.push(PROJECT_EXTENSION);
+        path.set_file_name(name);
+    }
+    Ok((path, format))
 }
 
 /// Where projects are saved and templates kept until the settings say otherwise: `Suhina`
@@ -283,6 +379,15 @@ pub struct ControlSurfaceWindow {
     pub scenes: usize,
 }
 
+/// The window's detail area, for a controller's Detail View and Clip/Device View LEDs: whether it
+/// is open and whether it shows the track's devices rather than the clip. Window state, not saved
+/// and not an undo step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewState {
+    pub detail_open: bool,
+    pub detail_devices: bool,
+}
+
 /// An edit that is only a device parameter's new value, which a playing engine can take
 /// without a new graph.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -293,12 +398,56 @@ pub struct ParamEdit {
     /// The parameter's index in the device's info.
     pub param: usize,
     pub value: f64,
+    /// The plug-in device's key for a message to [`suhina_engine::MIXER_PLUGIN`], whose `param`
+    /// is the plug-in's own parameter id; 0 for any other.
+    pub key: u64,
+}
+
+/// A range/polarity change for one LFO mapping, for the playing engine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MappingEdit {
+    pub(crate) track: suhina_model::TrackId,
+    pub(crate) source: suhina_model::DeviceId,
+    pub(crate) slot: u8,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
+    pub(crate) bipolar: bool,
+}
+
+/// A DAWproject copy prepared on the session's thread, ready to be packaged on a worker
+/// ([`Session::prepare_dawproject`]).
+pub struct PreparedDawproject {
+    path: PathBuf,
+    project: Project,
+}
+
+impl PreparedDawproject {
+    /// The file [`PreparedDawproject::write`] writes.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Writes the package, away from the session thread. Returns what the format could not keep.
+    pub fn write(self) -> Result<Vec<String>, String> {
+        suhina_dawproject::write_file(&self.path, &self.project, None)
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
 }
 
 pub struct Session {
+    analysis: instrument_analysis::Jobs,
     project: Project,
+    /// This open project's identity, counted from the process's first session: a reading that
+    /// must be told apart from another tab's (`project.info`), never saved.
+    identity: u64,
     source: Option<PathBuf>,
+    /// Media extracted from an imported DAWproject package, which this session vouches for
+    /// reading (`docs/spec/missing-files.md` › Project file boundaries).
+    imported_media: Vec<PathBuf>,
     history: history::History,
+    /// Files an editing command wrote outside the project, waiting to join its undo step once
+    /// the command has passed validation and commit.
+    pending_disk_changes: Vec<history::DiskChange>,
     clipboards: clipboards::Clipboards,
     /// How long the fades of a part comped from a take are, in milliseconds (Settings ›
     /// Arrangement › Take lanes, #1078): the crossfade where it meets a part of another take.
@@ -314,6 +463,7 @@ pub struct Session {
     pub(crate) sync: player_sync::PlayerSync,
     /// The project's plug-ins, running while it plays (ADR 0006).
     pub(crate) plugins: rack::Rack,
+    pending_ara_render: Option<AraRender>,
     audio: project_audio::ProjectAudio,
     device_files: device_files::DeviceFiles,
     /// The frozen tracks' renders (`freeze.rs`).
@@ -321,9 +471,23 @@ pub struct Session {
     /// Plug-in parameters the user moved in a plug-in's own editor since the window last asked
     /// (track, device on the track's chain, parameter id), for its lanes to show them (#1205).
     pub(crate) touched: Vec<(suhina_model::TrackId, usize, u32)>,
+    /// Plug-in editor reports held back while the modulation feedback table was mid-write, for
+    /// [`crate::devices::keep_plugin_params_in_step`] to classify on a later frame.
+    pub(crate) deferred_plugin_edits: Vec<(u64, u32, f64)>,
+    /// Recent modulation effective values sent to hosted plug-in parameters, kept briefly after
+    /// a mapping is unmapped so delayed host echoes are not mistaken for manual edits.
+    pub(crate) modulation_sent: Vec<crate::devices::SentModulation>,
+    /// The plug-in parameters a macro maps whose editor moves were sent back, while the plug-in
+    /// keeps reporting them: the value each reported and the macro's (`devices::macro_restores`).
+    pub(crate) macro_restored: Vec<(u64, u32, f64, f64)>,
     /// When the project was last backed up and where (`backup.rs`).
     pub(crate) backup: backup::SessionBackups,
     pub(crate) live: live_input::LiveInput,
+    /// The pads held on mapped MIDI notes, each with the target its press ran, so its release
+    /// lets go of that target (`mapping.rs`). Not saved, not an undo step.
+    pub(crate) mapped_held: Vec<mapping::HeldPad>,
+    /// Temporary sample replacement on a drum kit pad (#1900); not saved, not an undo step.
+    pub(crate) sample_audition: Option<sample_audition::SampleAudition>,
     /// The take lane heard in place of its track's clips (`take.solo`, #989): its track and its
     /// index in `arrangement.takes`. Not saved, not an undo step.
     pub(crate) take_solo: Option<(suhina_model::TrackId, usize)>,
@@ -331,10 +495,22 @@ pub struct Session {
     /// device of its chain — what controllers, mappings and agents point at. Not saved, not an
     /// undo step.
     pub(crate) selection: selection::Selection,
-    /// Window actions a command asked for (`view.detail`, `view.devices`), for the window to
-    /// run at its next frame: a surface program's buttons reach the detail area this way. Not
-    /// saved, not an undo step.
+    /// Whether the window shows the Arrangement: a surface's sequencer Play/Stop then follows
+    /// the transport, not the selected Launcher clip. Not saved, not an undo step.
+    pub(crate) arrangement_shown: bool,
+    /// The Arrangement's zoom as the window shows it: points per beat, and the selected track's
+    /// lane height in points (0 until the first frame). Not saved, not an undo step.
+    pub(crate) arrangement_zoom: (f32, f32),
+    /// The notes the MIDI inputs played since the last `clip.capture`, shared with the MIDI
+    /// layer's live input (not saved, not an undo step).
+    pub(crate) capture: Arc<capture::Capture>,
+    /// Window actions a command asked for (`view.detail`, `view.devices`, `view.clip`), for the
+    /// window to run at its next frame: a surface program's buttons reach the detail area this
+    /// way. Not saved, not an undo step.
     pub(crate) view_actions: Vec<(String, serde_json::Value)>,
+    /// What the window's detail area shows (`view.state`), for a controller's Detail View and
+    /// Clip/Device View LEDs. The window publishes it each frame; not saved, not an undo step.
+    pub(crate) view_state: ViewState,
     /// The Launcher windows control surfaces show (`surface.setWindow`), for the window to draw
     /// their outlines. Not saved, not an undo step.
     pub(crate) control_surfaces: Vec<ControlSurfaceWindow>,
@@ -373,6 +549,10 @@ const MAX_CONTROL_SURFACES: usize = 16;
 const DEVICE_FILE_OUTSIDE: &str =
     "the file is outside the project's folder and what Suhina trusts: choose it again to load it";
 
+/// The next open project's identity: starting at 1 so a missing reading is never mistaken for
+/// a real one.
+static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Session {
     /// A session on `project`. Its lanes, clips and scenes without an id get one, so commands can
     /// name them (ADR 0025).
@@ -382,25 +562,42 @@ impl Session {
         // A track saved without a color of its own (before tracks stored one) is given the
         // color it shows, once. Not an edit: nothing to undo.
         project.fill_track_colors();
+        // A file saved before tracks and their Launcher columns shared an order opens with the
+        // columns in track order, as the view and surface programs show them.
+        project.order_launcher_columns();
         Self {
+            analysis: instrument_analysis::Jobs::default(),
             project,
+            identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source: None,
+            imported_media: Vec::new(),
             history: history::History::default(),
+            pending_disk_changes: Vec::new(),
             clipboards: clipboards::Clipboards::default(),
             take_crossfade_ms: Project::COMP_CROSSFADE_MS,
             one_new_track_color: false,
             new_clips_take_track_color: true,
             plugins: rack::Rack::default(),
+            pending_ara_render: None,
             audio: project_audio::ProjectAudio::default(),
             device_files: device_files::DeviceFiles::default(),
             freezes: freeze::Freezes::default(),
             sync: player_sync::PlayerSync::default(),
             touched: Vec::new(),
+            deferred_plugin_edits: Vec::new(),
+            modulation_sent: Vec::new(),
+            macro_restored: Vec::new(),
             backup: backup::SessionBackups::default(),
             live: live_input::LiveInput::default(),
+            mapped_held: Vec::new(),
+            sample_audition: None,
             take_solo: None,
             selection: selection::Selection::default(),
+            arrangement_shown: false,
+            arrangement_zoom: (0.0, 0.0),
+            capture: Arc::new(capture::Capture::default()),
             view_actions: Vec::new(),
+            view_state: ViewState::default(),
             control_surfaces: Vec::new(),
             default_input: suhina_model::InputChannels::None,
             defaulted: Vec::new(),
@@ -429,6 +626,7 @@ impl Session {
         let keyed = |path: &str| std::path::Path::new(path).is_absolute() || path.starts_with("builtin:");
         self.device_files.notes.retain(|path, _| keyed(path));
         self.device_files.assets.entries.retain(|path, _| keyed(path.as_ref()));
+        crate::devices::sync_parameter_maps(self);
     }
 
     /// The library's root, when it was set ([`Session::set_library_base`]).
@@ -436,9 +634,25 @@ impl Session {
         self.library_base.as_deref()
     }
 
+    /// Stages a library-file change for an editing command; [`Session::execute`] writes it only
+    /// after the project edit passes validation, and attaches it to the undo step.
+    pub(crate) fn stage_disk_change(&mut self, change: history::DiskChange) {
+        self.pending_disk_changes.push(change);
+    }
+
     /// Takes the window actions a command asked for, for the window to run this frame.
     pub fn take_view_actions(&mut self) -> Vec<(String, serde_json::Value)> {
         std::mem::take(&mut self.view_actions)
+    }
+
+    /// What the window's detail area shows, for a controller's view LEDs.
+    pub fn view_state(&self) -> ViewState {
+        self.view_state
+    }
+
+    /// Publishes the window's detail area for a controller's view LEDs. Not an edit.
+    pub fn set_view_state(&mut self, state: ViewState) {
+        self.view_state = state;
     }
 
     /// Sets or moves the Launcher window a control surface shows, by its id. At most
@@ -548,18 +762,35 @@ impl Session {
     }
 
     /// The project as the engine plays it: with a soloed take lane's clips in place of its
-    /// track's (#989).
-    fn heard_project(&self) -> std::borrow::Cow<'_, Project> {
-        let Some((track, index)) = self.take_solo else { return std::borrow::Cow::Borrowed(&self.project) };
-        let Some(take) = self.project.arrangement.takes.get(index).filter(|t| t.track == track) else {
-            return std::borrow::Cow::Borrowed(&self.project);
-        };
+    /// track's (#989), and a temporary sample-replacement candidate on its pad (#1900), without
+    /// writing either into the project the person saves or undoes.
+    fn heard_project(&self) -> Option<Project> {
+        let take = self.take_solo.and_then(|(track, index)| {
+            self.project.arrangement.takes.get(index).filter(|t| t.track == track).map(|_| (track, index))
+        });
+        let replacement =
+            self.sample_audition.as_ref().and_then(|audition| Some((audition, audition.heard_branch(&self.project)?)));
+        if take.is_none() && replacement.is_none() {
+            return None;
+        }
         let mut heard = self.project.clone();
-        if let Some(lane) = heard.arrangement.lanes.iter_mut().find(|l| l.track == Some(track)) {
+        if let Some((track, index)) = take
+            && let Some(take) = self.project.arrangement.takes.get(index)
+            && let Some(lane) = heard.arrangement.lanes.iter_mut().find(|l| l.track == Some(track))
+        {
             lane.clips = take.clips.clone();
         }
+        if let Some((audition, branch)) = replacement
+            && let Some(path) = crate::sample_audition::find_kit(&heard, audition.track, audition.kit)
+            && let Some(channel) = heard.channel_of_track_mut(audition.track)
+            && let Some(group) =
+                suhina_model::device_at_mut(&mut channel.devices, &path).and_then(suhina_model::Device::as_group_mut)
+            && let Some(slot) = group.branches.get_mut(audition.pad)
+        {
+            *slot = branch;
+        }
         let _ = heard.assign_ids();
-        std::borrow::Cow::Owned(heard)
+        Some(heard)
     }
 
     /// Whether the clips copied for `clip.paste` play audio: `Some(true)` for audio, `Some(false)`
@@ -640,13 +871,21 @@ impl Session {
     /// ([`suhina_media::locate`]). `None` while nothing is decoded for the name, and for a path
     /// neither reaches, which is never touched (a network share a project names; #617).
     pub(crate) fn loaded_path(&self, file: &str, absolute: Option<&str>) -> Option<PathBuf> {
-        if !self.decodes(file) {
-            return None;
-        }
+        // A recorded origin is where the file was read, even if this frontend did not decode
+        // it: an imported package's extracted files are trusted without being decoded.
         if let Some(path) = self.audio.origins.get(file) {
             return Some(path.clone());
         }
+        if !self.decodes(file) {
+            return None;
+        }
         suhina_media::locate(file, absolute, &self.audio_from(), &self.audio.trusted)
+    }
+
+    /// Where the audio under `file` was actually decoded from, when that is known: saving uses
+    /// it rather than a file that appeared at the name's path since (#617).
+    pub(crate) fn recorded_origin(&self, file: &str) -> Option<PathBuf> {
+        self.audio.origins.get(file).cloned()
     }
 
     /// Whether audio is decoded for the file a clip or device names as `file` (all of a Stems
@@ -766,6 +1005,36 @@ impl Session {
     /// each file once, and a test counts them to keep it that way.
     pub fn device_file_loads(&self) -> u64 {
         self.device_files.loads
+    }
+
+    /// Whether the audio of `region` is in the pool, decoding it first when its file is found:
+    /// for a file the project remembers without a clip that plays it.
+    pub(crate) fn load_region(&mut self, region: &suhina_model::AudioRegion) -> bool {
+        let key = region.pool_key();
+        if self.audio.pool.files.contains_key(key.as_ref()) {
+            return true;
+        }
+        let absolute = region.absolute_file.as_deref();
+        let Some(path) = suhina_media::locate(&region.file, absolute, &self.audio_from(), &self.audio.trusted) else {
+            return false;
+        };
+        let data = match region.stream {
+            None => suhina_media::decode_file(&path).ok(),
+            Some(stream) => {
+                suhina_media::stems::decode_streams(&path).ok().and_then(|all| all.into_iter().nth(usize::from(stream)))
+            }
+        };
+        let Some(data) = data else { return false };
+        self.audio.origins.insert(region.file.clone(), path);
+        self.audio.pool.files.insert(key.into_owned(), std::sync::Arc::new(data));
+        self.audio.changed = true;
+        true
+    }
+
+    /// Takes back what [`Session::add_audio`] put in the pool under `key`.
+    pub(crate) fn drop_audio(&mut self, key: &str) {
+        self.audio.origins.remove(key);
+        self.audio.pool.files.remove(key);
     }
 
     /// Puts audio made by a command (a consolidated range) into the pool under `key`, for the
@@ -976,6 +1245,24 @@ impl Session {
         self.live.armed.contains(&track) && self.project.tracks.iter().any(|t| t.id == track)
     }
 
+    /// Whether live input from `source` is heard on `track`: the track is monitored from its
+    /// controller (armed under Auto, always under In) and its MIDI input port and channel take
+    /// the source, as the engine routes live notes.
+    pub fn track_hears_live(&self, track: suhina_model::TrackId, source: suhina_engine::LiveSource) -> bool {
+        let Some(t) = self.project.track(track) else { return false };
+        let armed = self.is_armed(track);
+        let monitored = if !t.content.notes {
+            armed
+        } else {
+            match t.midi_input.monitor {
+                suhina_model::Monitor::Auto => armed,
+                suhina_model::Monitor::In => true,
+                suhina_model::Monitor::Off => false,
+            }
+        };
+        monitored && live_filter(&self.project, track).takes(source)
+    }
+
     /// The selected track (`docs/spec/selection.md`, #1679): what the window, controllers,
     /// mappings and agents point at. `None` when nothing is selected or the track is gone. A
     /// presentation folder is a track without a channel, and Main is a channel without a track.
@@ -990,6 +1277,19 @@ impl Session {
     /// the device is gone.
     pub fn selected_device_path(&self) -> Option<Vec<usize>> {
         self.selection.device_path(&self.project)
+    }
+
+    /// The selected clip and its track, when one is: what the piano roll and a surface's
+    /// sequencer edit. `None` when nothing is selected, the clip is gone, or it moved to
+    /// another track.
+    pub fn selected_clip(&self) -> Option<(suhina_model::TrackId, suhina_model::ClipId)> {
+        self.selection.clip(&self.project)
+    }
+
+    /// The selected Launcher slot and its track, filled or empty: where a surface's sequencer
+    /// creates a clip when the slot has none.
+    pub fn selected_slot(&self) -> Option<(suhina_model::TrackId, usize)> {
+        self.selection.slot(&self.project).map(|(track, scene, _)| (track, scene))
     }
 
     /// Arms `track` or disarms it; `exclusive` also disarms every other track. The playing
@@ -1007,6 +1307,22 @@ impl Session {
     /// The sending end of the playing engine's live-note queue, the first time it is asked for.
     pub(crate) fn take_live_input(&mut self) -> Option<suhina_engine::LiveSender> {
         self.sync.player.as_mut().and_then(Player::take_live_input)
+    }
+
+    /// The notes the MIDI inputs played since the last `clip.capture`, for the MIDI layer to fill.
+    pub(crate) fn capture_sink(&self) -> Arc<capture::Capture> {
+        Arc::clone(&self.capture)
+    }
+
+    /// Tells the session whether the window shows the Arrangement, so a surface program's
+    /// sequencer Play/Stop can follow the transport there instead of the selected clip.
+    pub fn set_arrangement_shown(&mut self, shown: bool) {
+        self.arrangement_shown = shown;
+    }
+
+    /// Tells the session the Arrangement's zoom, for a surface's Transport screens.
+    pub fn set_arrangement_zoom(&mut self, horizontal: f32, vertical: f32) {
+        self.arrangement_zoom = (horizontal, vertical);
     }
 
     /// The reading end of the playing engine's MIDI output queue, the first time it is asked
@@ -1173,8 +1489,17 @@ impl Session {
                 player.settle_suspended();
                 player.set_audio(std::sync::Arc::new(self.audio.pool.clone()));
                 player.set_device_assets(std::sync::Arc::new(self.device_files.assets.clone()));
+            }
+            let devices = suhina_engine::plugin_devices(&self.project);
+            let mut notices = Vec::new();
+            let changed = self.plugins.sync_player_maps(&self.project, &devices, player, &mut notices);
+            self.plugins.push_notices(notices);
+            // A changed rate rebuilds the parked graph from the carried maps: refresh it too when
+            // imported marks moved while suspended.
+            if changed || (retained && !changed_rate) {
                 player.update(&self.project)?;
             }
+            self.plugins.graph_updated();
             if let Err(error) = player.resume(idle, cue_gain) {
                 self.release_player();
                 self.sync.output_open_failed = true;
@@ -1240,12 +1565,22 @@ impl Session {
     /// Tells the plug-ins on `track` that edit clips (ARA, ADR 0033) which of its arrangement
     /// clips is selected, so their editors show it; `None` selects none. Never waits for a host.
     pub fn select_ara_clip(&mut self, track: suhina_model::TrackId, clip: Option<suhina_model::ClipId>) {
-        let Some(channel) = self.project.track(track).and_then(|t| t.channel) else {
-            return;
-        };
+        let owner = clip.and_then(|id| self.clip_ara_device(track, id));
+        self.select_ara_stage(track, clip, owner);
+    }
+
+    /// Focus a retained editor without changing which stage plays.
+    pub fn select_ara_stage(
+        &mut self,
+        track: suhina_model::TrackId,
+        clip: Option<suhina_model::ClipId>,
+        owner: Option<usize>,
+    ) {
+        let Some(channel) = self.project.track(track).and_then(|t| t.channel) else { return };
         let region = clip.map(|c| format!("clip-{}", c.0));
         for device in suhina_engine::plugin_devices(&self.project).into_iter().filter(|d| d.channel == channel) {
-            self.plugins.select_ara(device.key, region.clone());
+            let selected = if device.path.len() == 1 && owner == Some(device.position) { region.clone() } else { None };
+            self.plugins.select_ara(device.key, selected);
         }
     }
 
@@ -1282,8 +1617,116 @@ impl Session {
             .filter(|p| p.ara)
             .find(melodyne)
             .or_else(|| catalog.plugins().find(|p| p.ara))
-            .or_else(|| catalog.plugins().filter(|p| p.spec().starts_with("vst3:")).find(melodyne))?;
+            .or_else(|| {
+            catalog.plugins().filter(|p| p.spec().starts_with("vst3:") && catalog.ara_enabled(&p.spec())).find(melodyne)
+        })?;
         Some((chosen.name.clone(), chosen.spec()))
+    }
+
+    /// Changes whenever the plug-in catalog or the plug-ins found to edit clips changes.
+    pub fn ara_plugins_revision(&self) -> u64 {
+        self.plugins.ara_plugins_revision()
+    }
+
+    /// The installed plug-ins that edit clips (ARA), by name and spec, as a clip's menu lists them
+    /// (ADR 0033 › Amendment: several ARA plug-ins on a track): the ones the scan marked and the
+    /// ones a host found to, by name; when there are none, [`Session::ara_plugin`]'s Melodyne.
+    /// Plug-ins of the same display name carry their format and vendor to tell them apart.
+    pub fn ara_plugins(&self) -> Vec<(String, String)> {
+        let Some(env) = self.plugins.env() else { return Vec::new() };
+        let mut found: Vec<(String, String, String, String, Option<std::path::PathBuf>)> = env
+            .catalog
+            .plugins()
+            .filter(|p| p.ara || self.plugins.found_to_edit_clips(&p.spec()))
+            .map(|p| (p.name.clone(), p.spec(), p.format().to_uppercase(), p.vendor.clone(), Some(p.path.clone())))
+            .collect();
+        if found.is_empty()
+            && let Some((name, spec)) = self.ara_plugin()
+        {
+            let plugin = env.catalog.plugins().find(|p| p.spec() == spec);
+            let format = plugin
+                .map(|p| p.format().to_uppercase())
+                .unwrap_or_else(|| spec.split_once(':').map_or_else(String::new, |(format, _)| format.to_uppercase()));
+            let vendor = plugin.map(|p| p.vendor.clone()).unwrap_or_default();
+            found.push((name, spec, format, vendor, None));
+        }
+        found.sort_by_cached_key(|(name, spec, ..)| (name.to_lowercase(), spec.clone()));
+        found.dedup_by(|a, b| a.1 == b.1);
+        let mut counts = std::collections::HashMap::new();
+        for (name, ..) in &found {
+            *counts.entry(name.clone()).or_insert(0usize) += 1;
+        }
+        let mut seen = std::collections::HashSet::new();
+        found
+            .into_iter()
+            .map(|(name, spec, format, vendor, path)| {
+                let label = if counts.get(&name).copied().unwrap_or(0) > 1 {
+                    let detail = if vendor.is_empty() { format } else { format!("{format} · {vendor}") };
+                    let mut label = format!("{name} ({detail})");
+                    if !seen.insert(label.clone()) {
+                        let file = path
+                            .as_deref()
+                            .and_then(std::path::Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(spec.as_str());
+                        label = format!("{name} ({detail} · {file})");
+                        if !seen.insert(label.clone()) {
+                            label = format!("{name} ({detail} · {spec})");
+                            seen.insert(label.clone());
+                        }
+                    }
+                    label
+                } else {
+                    name
+                };
+                (label, spec)
+            })
+            .collect()
+    }
+
+    /// The index in `track`'s chain of the plug-in that edits `clip` (ARA): the clip host it names,
+    /// or on a track with no clip host, the plug-in from before clips named theirs that edits all
+    /// of its clips ([`Session::ara_device`]).
+    pub fn clip_ara_device(&self, track: suhina_model::TrackId, clip: suhina_model::ClipId) -> Option<usize> {
+        let p = &self.project;
+        if p.clip_hosts(track).is_empty() {
+            return self.ara_device(track);
+        }
+        let clip = p
+            .arrangement
+            .lanes
+            .iter()
+            .filter(|l| l.track == Some(track))
+            .flat_map(|l| &l.clips)
+            .find(|c| c.id == clip)?;
+        p.clip_host_of(track, clip).or_else(|| {
+            let last = clip.audio.ara_stages.last()?;
+            p.channel_of_track(track)?.devices.iter().position(|d| d.clip_host && d.id == last.host)
+        })
+    }
+
+    /// The spec of the installed plug-in of the device at `device` in `track`'s chain, as
+    /// `device.addPlugin` and `clip.setAra` take it.
+    pub fn device_spec(&self, track: suhina_model::TrackId, device: usize) -> Option<String> {
+        let env = self.plugins.env()?;
+        let device = self.project.channel_of_track(track)?.devices.get(device)?;
+        crate::plugins::device_plugin(&env.catalog, device).map(|(found, _)| found.plugin.spec())
+    }
+
+    /// The project's plug-in devices that the rack has an instance for, in the project's order,
+    /// each with the track or channel it is on: what the trace lists as loaded plug-ins. Never
+    /// waits for a host.
+    pub fn loaded_plugins(&self) -> Vec<LoadedPlugin> {
+        suhina_engine::plugin_devices(&self.project)
+            .into_iter()
+            .filter_map(|device| {
+                let mut loaded = self.plugins.loaded(device.key)?;
+                let track = device.track.and_then(|id| self.project.track(id)).map(|track| track.name.clone());
+                let channel = || self.project.channel(device.channel).map(|channel| channel.name.clone());
+                loaded.place = track.or_else(channel).unwrap_or_default();
+                Some(loaded)
+            })
+            .collect()
     }
 
     /// The tracks whose chain runs a plug-in bound to their audio clips (ARA), each with the
@@ -1313,31 +1756,118 @@ impl Session {
         self.plugins.fit_editors(&keyed);
     }
 
-    /// Waits up to `timeout` until none of the project's plug-ins is still starting.
-    pub fn wait_for_plugins(&mut self, timeout: std::time::Duration) -> Vec<String> {
+    /// Waits until none of the project's plug-ins is still starting: each start answers within
+    /// its launch's timeout, and this waits for those answers rather than a clock of its own.
+    pub fn wait_for_plugins(&mut self) -> Vec<String> {
         match self.sync.player.as_mut() {
-            Some(player) => self.plugins.wait_started(&self.project, &self.audio.pool, player, timeout),
+            Some(player) => self.plugins.wait_started(&self.project, &self.audio.pool, player),
             None => Vec::new(),
         }
+    }
+
+    /// The parameters of the hosted plug-in device `key` for a read such as `lfo.list`, allowing
+    /// a frozen track's plug-in to be queried from its host when no listing survives a project
+    /// reopen yet.
+    pub(crate) fn plugin_params_for_read(&mut self, key: u64) -> Result<Vec<suhina_plugins::ParamInfo>, CommandError> {
+        self.plugins.params_for_project(&self.project, key)
+    }
+
+    /// The parameters of the hosted plug-in device `key` for a mapping edit `mapping`, requiring
+    /// a fresh listing for that request when it will write a base for an undriven parameter.
+    pub(crate) fn plugin_params_for_mapping(
+        &mut self,
+        key: u64,
+        mapping: crate::rack::MappingKey,
+        needs_fresh: bool,
+    ) -> Result<Vec<suhina_plugins::ParamInfo>, CommandError> {
+        self.plugins.params_for_mapping(&self.project, key, mapping, needs_fresh)
+    }
+
+    /// The parameters of the hosted plug-in device `key` for the explicit listing command,
+    /// waiting for a running plug-in's answer while a resting frozen one still probes in the
+    /// background.
+    pub(crate) fn plugin_params_for_listing_command(
+        &mut self,
+        key: u64,
+    ) -> Result<Vec<suhina_plugins::ParamInfo>, CommandError> {
+        self.plugins.params_for_listing_command(&self.project, key)
+    }
+
+    /// The cached parameter listing of the plug-in device at `path` on `track`, without asking
+    /// its host; used for mapping metadata while the device is not running or between listings.
+    pub fn cached_plugin_params_at(
+        &self,
+        track: suhina_model::TrackId,
+        path: &[usize],
+    ) -> Option<Vec<suhina_plugins::ParamInfo>> {
+        let key = plugin_key_at_path(&self.project, track, path)?;
+        self.plugins.cached_params(key)
     }
 
     /// What is known about the plug-in device at `device` among `track`'s channel's devices;
     /// `None` for devices that are not plug-ins or while the project does not play.
     pub fn plugin_report(&mut self, track: suhina_model::TrackId, device: usize) -> Option<PluginReport> {
         let key = plugin_key_at(&self.project, track, device)?;
-        self.plugins.report(key)
+        let mut report = self.plugins.report(key)?;
+        self.adjust_modulated_report(key, &mut report);
+        Some(report)
     }
 
     /// The report of the plug-in device with key `key` ([`suhina_engine::plugin_key`]), such as
     /// the one the engine names as missing the most blocks.
     pub fn plugin_report_by_key(&mut self, key: u64) -> Option<PluginReport> {
-        self.plugins.report(key)
+        let mut report = self.plugins.report(key)?;
+        self.adjust_modulated_report(key, &mut report);
+        Some(report)
     }
 
     /// The report of the plug-in device at `path` on `track`, inside device groups too.
     pub fn plugin_report_at(&mut self, track: suhina_model::TrackId, path: &[usize]) -> Option<PluginReport> {
         let key = plugin_key_at_path(&self.project, track, path)?;
-        self.plugins.report(key)
+        let mut report = self.plugins.report(key)?;
+        self.adjust_modulated_report(key, &mut report);
+        Some(report)
+    }
+
+    /// Reports a mapped plug-in parameter at its stable base value while its live listed value is
+    /// the modulated effective value, when the project stores no base of its own.
+    fn adjust_modulated_report(&self, key: u64, report: &mut PluginReport) {
+        if self.project.modulations.is_empty() {
+            return;
+        }
+        let Some(found) = suhina_engine::plugin_devices(&self.project).into_iter().find(|d| d.key == key) else {
+            return;
+        };
+        let Some(channel) = self.project.channels.iter().find(|c| c.id == found.channel) else { return };
+        let Some(device) = suhina_model::device_at(&channel.devices, &found.path) else { return };
+        let mapped: Vec<u32> = self
+            .project
+            .modulations
+            .iter()
+            .filter(|m| m.target == device.id)
+            .filter_map(|m| suhina_engine::param_id(&m.param))
+            .filter(|id| !device.params.iter().any(|p| suhina_engine::param_id(&p.id) == Some(*id)))
+            .collect();
+        if mapped.is_empty() {
+            return;
+        }
+        let Some(params) = report.params.as_ref() else { return };
+        let mut list = params.to_vec();
+        let mut changed = false;
+        for param in &mut list {
+            if mapped.contains(&param.id)
+                && let Some(base) = self.plugins.param_base(key, param.id)
+                && base.is_finite()
+                && param.value != base
+            {
+                param.value = base;
+                param.text.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            report.params = Some(list.into());
+        }
     }
 
     /// Sets parameter `id` of the hosted plug-in at `device` on `track`'s chain to `value` for
@@ -1353,6 +1883,9 @@ impl Session {
                 suhina_model::DeviceKind::Clap { .. }
                     | suhina_model::DeviceKind::Vst3 { .. }
                     | suhina_model::DeviceKind::Vst2 { .. }
+                    | suhina_model::DeviceKind::Au { .. }
+                    | suhina_model::DeviceKind::Au3 { .. }
+                    | suhina_model::DeviceKind::Faust { .. }
             )
         });
         let Ok(param) = usize::try_from(id) else { return false };
@@ -1361,7 +1894,7 @@ impl Session {
             && value.is_finite()
             && let Some(player) = self.sync.player.as_mut()
         {
-            return player.set_device_param(ParamEdit { track, device, param, value }).is_ok();
+            return player.set_device_param(ParamEdit { track, device, param, value, key: 0 }).is_ok();
         }
         false
     }
@@ -1475,7 +2008,7 @@ impl Session {
         })
     }
 
-    /// Opens a project (`.suhina`) or imports a project (`.als`, `.flp`). Returns
+    /// Opens a project (`.suhina`) or imports a project (`.als`, `.flp`, `.dawproject`). Returns
     /// the session and the importer's warnings. Any other file is refused by its extension.
     /// The NAM devices' files are read here, so the session is ready for the planned audio
     /// before a player is attached.
@@ -1504,8 +2037,10 @@ impl Session {
         trusted: &suhina_media::Trusted,
         resolve: impl FnOnce(&[String]) -> Vec<Option<PathBuf>>,
     ) -> Result<(Self, Vec<String>), CommandError> {
+        let mut imported_media = Vec::new();
         let (project, warnings) = if suhina_project_file::is_project_file(path) {
-            let project = suhina_project_file::read_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut project = suhina_project_file::read_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            suhina_project_file::resolve_faust(&mut project, path.parent().unwrap_or(Path::new(".")));
             (project, Vec::new())
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("flp")) {
             let mut import = suhina_flp::import_file_with_samples(path, trusted, resolve)
@@ -1513,6 +2048,14 @@ impl Session {
             // FL Studio has no scenes: the Launcher gets a new project's empty ones.
             crate::blank::give_empty_scenes(&mut import.project);
             (import.project, import.warnings)
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dawproject")) {
+            let import = suhina_dawproject::read_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            imported_media = import.media;
+            let mut project = import.project;
+            // DAWproject has no scenes in an arrangement-only package; give it the blank
+            // project's, as the other importer without scenes does.
+            crate::blank::give_empty_scenes(&mut project);
+            (project, import.warnings)
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
             // A zipped project opens once it is unpacked into a folder the person chose
             // (`extract_zipped_project`): the window asks where, the CLI takes --extract-to.
@@ -1523,7 +2066,7 @@ impl Session {
             .into());
         } else if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("als")) {
             return Err(format!(
-                "{}: Suhina opens a project (.{}) or imports .als and .flp files, not this file",
+                "{}: Suhina opens a project (.{}) or imports .als, .flp and .dawproject files, not this file",
                 path.display(),
                 suhina_project_file::EXTENSION
             )
@@ -1534,6 +2077,12 @@ impl Session {
         };
         let mut session = Self::new(project);
         session.source = Some(path.to_path_buf());
+        session.imported_media = imported_media;
+        // The extracted files are the identities the clips now carry; an origin lets a native
+        // save collect them even when this frontend did not decode audio.
+        for media in &session.imported_media {
+            session.audio.origins.insert(media.display().to_string(), media.clone());
+        }
         session.audio.folder = path.parent().map(Path::to_path_buf);
         if let Some(base) = base {
             session.set_library_base(base.to_path_buf());
@@ -1582,6 +2131,13 @@ impl Session {
         self.audio.folder.as_deref()
     }
 
+    /// The media files extracted from an imported DAWproject package, which this session
+    /// vouches for reading, beyond what the project folder and the browser's library allow
+    /// (`docs/spec/missing-files.md` › Project file boundaries).
+    pub fn imported_media(&self) -> &[PathBuf] {
+        &self.imported_media
+    }
+
     /// Whether the project changed since it was opened or last saved, by a command or in a
     /// plug-in's editor (noticed as its state is read now and then; see
     /// [`Rack::check_edits`]).
@@ -1605,8 +2161,15 @@ impl Session {
             path.set_file_name(name);
         }
         let to = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+        // A package's embedded audio lives in the temporary cache; a native project must name
+        // files that last. Collect those files beside the project before it is written.
+        if !copy && !self.imported_media.is_empty() {
+            crate::relink::collect_imported(self, &to)?;
+            self.imported_media.clear();
+        }
         let (mut project, states) = self.heard();
         suhina_project_file::rebase_audio(&mut project, &self.audio_from(), &to, &|f, a| self.loaded_path(f, a));
+        suhina_project_file::rebase_faust(&mut project, &to);
         suhina_project_file::write_file(&path, &project).map_err(|e| CommandError::new(e.0))?;
         if !copy {
             self.source = Some(path.clone());
@@ -1624,6 +2187,8 @@ impl Session {
         let states = self.plugins.known_states();
         let mut project = self.with_states(&states);
         suhina_project_file::rebase_audio(&mut project, &self.audio_from(), folder, &|f, a| self.loaded_path(f, a));
+        // Faust sources stay absolute in a backup: it lives in another folder, so a relative
+        // source would resolve against the wrong one. Saving the project makes it relative.
         project
     }
 
@@ -1649,6 +2214,49 @@ impl Session {
     /// state is neither a change nor an undo step.
     pub fn project_as_heard(&mut self) -> Project {
         self.heard().0
+    }
+
+    /// A DAWproject copy taken on the session's thread: the project as heard, its instrument
+    /// roles resolved and its audio references checked against the session's trust. [`write`]
+    /// packages it, so a window can do the disk work on a worker.
+    pub fn prepare_dawproject(&mut self, path: PathBuf) -> Result<PreparedDawproject, CommandError> {
+        let mut project = self.project_as_heard();
+        // A project imported from another format may not say which plug-ins are instruments
+        // (an old `.als` import left them all `false`). DAWproject decides the track's kind
+        // from the role, so ask the installed plug-ins before writing it.
+        if let Some(env) = self.plugins.env() {
+            for channel in &mut project.channels {
+                suhina_model::visit_devices_mut(&mut channel.devices, &mut |device| {
+                    if !device.instrument
+                        && let Some((found, _)) = crate::device_plugin(&env.catalog, device)
+                    {
+                        device.instrument = crate::is_instrument(found.plugin);
+                    }
+                });
+            }
+        }
+        // Embed only audio the session would read: resolve every reference with the same trust
+        // the playback uses, and leave an untrusted one with no absolute file, so the writer
+        // keeps it as an external reference instead of copying bytes out of the project.
+        let folder = self.audio_folder().map(Path::to_path_buf).unwrap_or_default();
+        let trusted = self.trusted();
+        for content in &mut project.contents {
+            for lane in &mut content.lanes {
+                let suhina_model::LaneData::Audio(region) = &mut lane.data else { continue };
+                if region.file.is_empty() {
+                    continue;
+                }
+                // The file playback decoded from wins; only a name with no recorded origin is
+                // looked up again with the session's trust.
+                let key = region.pool_key().into_owned();
+                let found = match self.recorded_origin(&key) {
+                    Some(origin) => Some(origin),
+                    None => suhina_media::locate(&region.file, region.absolute_file.as_deref(), &folder, trusted),
+                };
+                region.absolute_file = found.map(|path| path.display().to_string());
+            }
+        }
+        Ok(PreparedDawproject { path, project })
     }
 
     /// [`Session::project_as_heard`] for a copy of `tracks`: only their plug-ins and those in the
@@ -1705,6 +2313,17 @@ impl Session {
 
     pub fn can_redo(&self) -> bool {
         !self.history.redo.is_empty()
+    }
+
+    /// The library file the next undo would change, if any. Agents use this to keep the user's
+    /// library files out of their reach, since those steps are refused to them.
+    pub fn undo_disk_file(&self) -> Option<&Path> {
+        self.history.undo.last()?.disk.first().map(|change| change.path.as_path())
+    }
+
+    /// The library file the next redo would change, if any.
+    pub fn redo_disk_file(&self) -> Option<&Path> {
+        self.history.redo.last()?.disk.first().map(|change| change.path.as_path())
     }
 
     /// How many steps an undo can go back now, and how many undo steps were ever made: with both,
@@ -2145,40 +2764,70 @@ impl Session {
         if let Some(frozen) = self.freezes.take_unsent() {
             player.set_frozen(frozen);
         }
-        let heard = self.take_solo.map(|_| self.heard_project().into_owned());
+        let heard = self.heard_project();
+        let heard = heard.as_ref().unwrap_or(&self.project);
+        let devices = suhina_engine::plugin_devices(heard);
         let Some(player) = self.sync.player.as_mut() else { return Ok(()) };
-        player.update_with_scenes(heard.as_ref().unwrap_or(&self.project), scenes).map_err(|e| PlayerLag {
+        let mut notices = Vec::new();
+        self.plugins.sync_player_maps(heard, &devices, player, &mut notices);
+        self.plugins.push_notices(notices);
+        let updated = player.update_with_scenes(heard, scenes);
+        if updated.is_ok() {
+            self.plugins.graph_updated();
+        }
+        updated.map_err(|e| PlayerLag {
             transient: matches!(e, suhina_engine::ControlError::Full(_) | suhina_engine::ControlError::StretchBusy),
             error: CommandError::new(format!("the edit was made, but the playing engine could not follow it: {e}")),
         })
     }
 
     fn push_undo(&mut self, before: Project) {
+        self.push_undo_with_disk(before, Vec::new());
+    }
+
+    fn push_undo_with_disk(&mut self, before: Project, disk: Vec<history::DiskChange>) {
         self.history.gesture = None;
         if self.history.undo.len() >= MAX_UNDO {
             self.history.undo.remove(0);
         }
-        self.history.undo.push(before);
+        self.history.undo.push(history::Step { project: before, disk });
         self.history.redo.clear();
         self.history.made = self.history.made.wrapping_add(1);
     }
 
-    fn undo(&mut self) -> bool {
-        let Some(previous) = self.history.undo.pop() else { return false };
-        let undone = std::mem::replace(&mut self.project, previous);
+    fn undo(&mut self) -> Result<bool, CommandError> {
+        let Some(previous) = self.history.undo.pop() else { return Ok(false) };
+        if let Err(error) = history::apply_disk_changes(&previous.disk, false) {
+            self.history.undo.push(previous);
+            return Err(CommandError::new(error));
+        }
+        let history::Step { project: previous_project, disk } = previous;
+        let undone = std::mem::replace(&mut self.project, previous_project);
         self.keep_counter(&undone);
-        self.history.redo.push(undone);
+        self.keep_view(&undone);
+        crate::devices::remember_removed_modulations(self, &undone);
+        self.history.redo.push(history::Step { project: undone, disk });
         self.history.changes = self.history.changes.wrapping_add(1);
-        true
+        // The step may map or unmap parameters: the moves sent back under the old mappings end.
+        self.macro_restored.clear();
+        Ok(true)
     }
 
-    fn redo(&mut self) -> bool {
-        let Some(next) = self.history.redo.pop() else { return false };
-        let undone = std::mem::replace(&mut self.project, next);
+    fn redo(&mut self) -> Result<bool, CommandError> {
+        let Some(next) = self.history.redo.pop() else { return Ok(false) };
+        if let Err(error) = history::apply_disk_changes(&next.disk, true) {
+            self.history.redo.push(next);
+            return Err(CommandError::new(error));
+        }
+        let history::Step { project: next_project, disk } = next;
+        let undone = std::mem::replace(&mut self.project, next_project);
         self.keep_counter(&undone);
-        self.history.undo.push(undone);
+        self.keep_view(&undone);
+        crate::devices::remember_removed_modulations(self, &undone);
+        self.history.undo.push(history::Step { project: undone, disk });
         self.history.changes = self.history.changes.wrapping_add(1);
-        true
+        self.macro_restored.clear();
+        Ok(true)
     }
 
     /// Keeps the id counter of the project an undo or redo stepped away from: an id handed out
@@ -2186,6 +2835,12 @@ impl Session {
     /// the undo took away (ADR 0025).
     fn keep_counter(&mut self, left: &Project) {
         self.project.next_id = self.project.next_id.max(left.next_id);
+    }
+
+    /// Keeps the view state of the project an undo or redo stepped away from: the pages the
+    /// devices' panels show are no undo step, so stepping through the history never turns them.
+    fn keep_view(&mut self, left: &Project) {
+        self.project.panel_pages.clone_from(&left.panel_pages);
     }
 }
 

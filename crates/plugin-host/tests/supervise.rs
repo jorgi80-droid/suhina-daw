@@ -145,6 +145,35 @@ fn clap_files_that_are_missing_or_not_plugins_are_errors() {
     assert!(matches!(&error, Some(PluginError::Host(_))), "{error:?}");
 }
 
+/// A settling wait whose host stops answering gives up when the caller cancels, rather than
+/// waiting out the launch timeout.
+#[test]
+fn settling_latency_stops_when_cancelled_during_an_unanswered_ping() {
+    let launch = Launch { timeout: Duration::from_secs(60), ..launch("test:clap-delay") };
+    let (mut plugin, _audio) = Plugin::start(launch).unwrap();
+    plugin.load_state(u32::MAX.to_le_bytes().to_vec()).unwrap();
+    let mut calls = 0;
+    let settled = plugin.settle_latency_while(|| {
+        calls += 1;
+        calls >= 20
+    });
+    assert_eq!(settled, None);
+    assert!(calls >= 20, "the wait was not polled while the host did not answer: {calls}");
+}
+
+/// A render whose latency cannot be confirmed is refused: the host keeps reporting a new value
+/// every time the settling ping asks, so the eight allowed rounds do not reach a fixed one.
+#[test]
+fn a_render_refuses_a_latency_the_host_keeps_changing() {
+    let (mut plugin, _audio) = start("test:changing-latency");
+    let refused = suhina_plugins::offline::plan_render(&mut plugin, 0, 64, FRAMES as u32);
+    assert!(
+        matches!(&refused, Err(PluginError::Host(why)) if why.contains("latency could not be confirmed")),
+        "{:?}",
+        refused.err()
+    );
+}
+
 /// Runs a real CLAP file through the host when `SUHINA_TEST_CLAP` names one
 /// (`path/to/plugin.clap`, optionally `#plugin.id`); skipped otherwise.
 #[test]
@@ -242,6 +271,19 @@ fn a_clap_plugin_gets_every_audio_port_it_declares() {
     // In real time too: the link's stereo goes through the main ports.
     let (_plugin, mut audio) = start("test:clap-ports");
     assert_eq!(block(&mut audio, PATIENT), (Outcome::Done, 1.0));
+}
+
+#[test]
+fn a_mono_plugin_hears_both_sides_of_a_stereo_link() {
+    // Right only, left only, identical and opposite channels. The CLAP plug-in passes
+    // its input through and the VST3 plug-in applies its default half gain.
+    for (plugin, gain) in [("test:clap-mono", 1.0), ("test:vst3-mono", 0.5)] {
+        let (_plugin, mut audio) = start(plugin);
+        let input = [0.0, 1.0, 1.0, 0.0, 0.75, 0.75, 1.0, -1.0];
+        let mut output = [9.0; 8];
+        assert_eq!(audio.process(&input, &mut output, PATIENT), Outcome::Done, "{plugin}");
+        assert_eq!(output, [0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.0, 0.0].map(|s| s * gain), "{plugin}");
+    }
 }
 
 #[test]
@@ -585,7 +627,7 @@ fn an_editor_embeds_in_the_window_the_engine_names() {
     assert_eq!(plugin.editor_size(), Some((300, 200)));
     assert!(soon(PATIENT, || parent.editor_children() == 1), "no editor child in the engine's window");
     // Placing it is never waited for; the host takes it between messages.
-    let shown = Placement { x: 8, y: 40, clip_x: 0, clip_y: 40, clip_width: 400, clip_height: 260 };
+    let shown = Placement { x: 8, y: 40, clip_x: 0, clip_y: 40, clip_width: 400, clip_height: 260, menus: [[0; 4]; 4] };
     assert!(plugin.place_editor(shown).unwrap());
     assert!(plugin.place_editor(Placement::HIDDEN).unwrap());
     // Audio keeps flowing, with the gain the editor set when it opened.

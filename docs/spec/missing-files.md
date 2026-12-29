@@ -3,7 +3,7 @@ description: What happens when a project's audio files cannot be found: the bar 
 read_when: missing files, missing samples, file not found, relink, locate, find files, moved samples, project.missingFiles, project.relinkFiles, library.findFiles
 type: spec
 status: draft
-last_verified: 2026-11-23
+last_verified: 2026-12-28
 covers:
   - crates/library/src/find.rs
   - crates/session/src/relink.rs
@@ -16,6 +16,11 @@ covers:
 A project names the audio files its clips play. When a file has moved or been renamed since the
 project was saved, it cannot be decoded and its clips are silent. Suhina says so when the
 project opens and helps find the files again.
+
+Instrument sources with a saved identity are verified before decoding and when explicitly
+relinked. A candidate with different encoded bytes is refused; choosing new source material
+uses **Import sample…** instead. The accepted modal model survives missing sources and relinks.
+See [Instrument presets](instrument-presets.md) for the collected-folder and hash contract.
 
 - **Sources:** the maintainer's request (2026-10-13); other DAWs have such a view (a list of missing
   files with an automatic search by name and a folder to search), known from their public
@@ -194,22 +199,28 @@ Over MCP, `folder` and every `to` path must be inside the server's read root ([`
 
 ## Collect and save
 
-File › Collect and save copies the audio the project plays from outside its folder into
-`Samples/Collected` in that folder, points every clip and sampler at the copies
-(`project.collect`, one undo step) and saves. A copy of the same name and size already there
-is used; another file of the same name gets a number, as `kick (2).wav`. A project not saved
-yet asks for its name first and collects into the folder chosen. Afterwards the folder holds
-everything the project plays, so it can be moved or shared as it is.
+File › Collect and save copies the audio the project plays and the Faust `.dsp` sources its
+devices run from outside its folder into `Samples/Collected` in that folder, points every clip,
+sampler and Faust device at the copies (`project.collect`, one undo step) and saves. It copies a
+device's own `.dsp`, not files that source imports from its folder, so those need to be inside
+the project folder already. A copy of
+the same name and size already there is used; another file of the same name gets a number, as
+`kick (2).wav`. A project not saved yet asks for its name first and collects into the folder
+chosen. Afterwards the folder holds everything the project plays, so it can be moved or shared
+as it is.
 
 ## Project file boundaries
 
 On project open, audio clips and sampler sources are resolved inside the project
-folder, without following symbolic links or junctions. Outside it, the desktop app reads a
-file the project names wherever it is on a local disk (a drive letter on Windows), as the
-person opened the project themselves; a network share or a device path is not read until
-they choose it. The CLI and the MCP server read only what the person chose themselves. All
-three open a project the same way (`Projects::open_path`, #764 › 3) and read their trust from the
-same `browser.json`, so a project the app plays the CLI renders and an agent hears:
+folder, without following symbolic links or junctions. Outside it, the desktop app, and the CLI
+for a project named on its command line (`render`, `play`, `save`, `plugin run-device`), read a
+file the project names wherever it is on a local disk (a drive letter on Windows), as the person
+opened the project themselves; a network share or a device path is not read until they choose it. The
+MCP server, whose projects and paths can come from an agent, reads only what the person chose
+themselves. All three open a project the same way (`Projects::open_path`, #764 › 3) and read
+their trust from the same `browser.json`, in Suhina's data folder (Settings › Projects and
+backups › *Settings folder*, which `data-location.txt` names, or `SUHINA_DATA`;
+[ui-settings](ui-settings.md)), so a project the app plays the CLI renders and an agent hears:
 
 - **Files they loaded and saved a project with.** Saving a project keeps the absolute
   paths of the audio it has decoded (dropped, loaded, recorded or relinked) as trusted,
@@ -225,8 +236,8 @@ same `browser.json`, so a project the app plays the CLI renders and an agent hea
   a project from someone else cannot name folders to read.
 
 Anything else a project names outside its folder is treated as missing, decided from the
-path alone before anything is read: in the desktop app a network share or a device path, in
-the CLI and the MCP server any path not trusted. A project that comes from someone else (live
+path alone before anything is read: in the desktop app and the CLI a network share or a device
+path, in the MCP server any path not trusted. A project that comes from someone else (live
 collaboration, when it arrives) is opened with the stricter rule too.
 Choose such a file through Locate/Apply to use it; saving then trusts it. MCP paths stay
 inside its configured read root.

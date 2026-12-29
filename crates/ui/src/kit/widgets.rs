@@ -909,6 +909,14 @@ pub fn text_input(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
     response
 }
 
+/// A multiline text edit, styled like [`text_input`] without the single line's underline.
+pub fn text_area(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
+    let el = TEXT_INPUT.enter();
+    let mut styled_ui = el.ui(ui);
+    let ui = &mut *styled_ui;
+    ui.add(edit.frame(input_frame()))
+}
+
 /// The fixed-rectangle counterpart used by browser rows and project dialogs.
 pub fn text_input_at(ui: &mut Ui, rect: Rect, edit: egui::TextEdit<'_>) -> Response {
     let el = TEXT_INPUT.enter();
@@ -917,6 +925,13 @@ pub fn text_input_at(ui: &mut Ui, rect: Rect, edit: egui::TextEdit<'_>) -> Respo
     let response = ui.put(rect, edit.frame(input_frame()));
     input_line_of(ui, &response, &el);
     response
+}
+
+/// A child `Ui` in `rect` that centers what it holds on the rect's height: a drop-down placed
+/// in a toolbar module sits on the module's middle line, level with the caption beside it, whatever
+/// height the theme gives its field.
+pub fn centered_row(rect: Rect) -> egui::UiBuilder {
+    egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center))
 }
 
 /// Closed choice fields show their surrounding surface; their menus retain normal styling: the
@@ -1149,6 +1164,29 @@ fn wheel_points(ui: &Ui) -> f32 {
             })
             .sum()
     })
+}
+
+/// The pass in which a text edit last held egui's keyboard focus, and whether it held it.
+const TEXT_EDIT_FOCUS: &str = "text-edit-focused";
+
+/// Records whether a text edit holds egui's keyboard focus after the frame's widgets are drawn.
+/// egui drops that focus when Escape is pressed before the next frame's widgets see the key, so
+/// remembering it lets Escape ownership checks still see the text field on that frame.
+pub(crate) fn note_text_edit_focus(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let focused = ctx.memory(|m| m.focused());
+    let text = focused.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(TEXT_EDIT_FOCUS), (text, pass)));
+}
+
+/// Whether a text edit holds the keyboard now, or held it when the last frame's widgets were
+/// drawn, so Escape cancels the edit before panel, menu or Map-mode shortcuts see it.
+pub(crate) fn text_edit_owns_keyboard(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let remembered = ctx
+        .data(|d| d.get_temp::<(bool, u64)>(egui::Id::unique(TEXT_EDIT_FOCUS)))
+        .is_some_and(|(text, drawn)| text && pass.saturating_sub(drawn) <= 2);
+    remembered || ctx.text_edit_focused()
 }
 
 /// The value control clicked or dragged last, and the frame it was drawn in: the arrow keys and
@@ -1400,6 +1438,15 @@ fn value_keys_with(
     }
     let active = ctx.data(|d| d.get_temp::<(egui::Id, u64)>(key)).is_some_and(|(id, _)| id == response.id);
     if !active {
+        return (0, false, None);
+    }
+    // A control that became disabled while it held the keys (a parameter a macro now maps) lets
+    // them go: it takes no keys, as it takes no clicks.
+    if !ui.is_enabled() {
+        ctx.data_mut(|d| {
+            d.remove::<(egui::Id, u64)>(key);
+            d.remove::<String>(typed_id);
+        });
         return (0, false, None);
     }
     // A press anywhere else lets it go.
@@ -2023,6 +2070,58 @@ pub(crate) fn play_glyph(painter: &egui::Painter, center: Pos2, playing: bool, c
 /// button with `id`, named `label`.
 pub(crate) fn push_button(ui: &Ui, painter: &Painter, rect: Rect, id: &str, response: &Response, label: &str) {
     push_face(ui, painter, rect, response, (label, Push::Plain), Some(id));
+}
+
+/// `text` laid out on one line in `font` with `spacing` points after each letter, in `color`: the
+/// captions and text buttons a canvas sets in spaced capitals over its own artwork.
+pub(crate) fn spaced_galley(ui: &Ui, text: &str, font: FontId, spacing: f32, color: Color32) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::text::TextFormat { font_id: font, extra_letter_spacing: spacing, color, ..Default::default() },
+    );
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// A text button in a layout, set in spaced capitals over a canvas's own artwork: `text` in
+/// capitals in `ink`, a little fainter until it is pointed at, with `label` its accessible label.
+/// `underline` draws the line of the chosen or primary one under it; any other shows a faint one
+/// under the pointer and a full one while it has the keyboard's focus. Not `enabled`, it is drawn
+/// at a third of its strength and takes no click.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn caps_button(
+    ui: &mut Ui,
+    label: &str,
+    text: &str,
+    font: FontId,
+    spacing: f32,
+    ink: Color32,
+    underline: Option<Color32>,
+    enabled: bool,
+) -> Response {
+    let galley = spaced_galley(ui, &text.to_uppercase(), font, spacing, ink);
+    // As wide as the laid-out word, so it never runs past the space it takes; the line sits 4
+    // points under it.
+    let size = Vec2::new(galley.size().x.max(1.0), galley.size().y + 6.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    if ui.is_rect_visible(rect) {
+        let hovered = if enabled { hover(ui, &response) } else { 0.0 };
+        let color = ink.gamma_multiply(if enabled { 0.8 + 0.2 * hovered } else { 0.35 });
+        let painter = ui.painter();
+        painter.galley_with_override_text_color(rect.min, galley, color);
+        let line = rect.bottom() - 1.0;
+        if let Some(accent) = underline {
+            painter.hline(rect.x_range(), line, Stroke::new(2.0, accent));
+        } else if response.has_focus() {
+            painter.hline(rect.x_range(), line, Stroke::new(1.0, color));
+        } else if hovered > 0.0 {
+            painter.hline(rect.x_range(), line, Stroke::new(1.0, ink.gamma_multiply(0.35 * hovered)));
+        }
+    }
+    response
 }
 
 /// A button with `text` on it, `label` for screen readers and tests; true when clicked. Its id is

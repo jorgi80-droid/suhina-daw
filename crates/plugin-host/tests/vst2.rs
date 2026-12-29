@@ -22,8 +22,6 @@ use suhina_plugins::{Launch, Plugin};
 
 /// How long anything waits for the host process.
 const PATIENT: Duration = Duration::from_secs(20);
-/// More than a plug-in's start may take, so the wait ends with the start's own answer.
-const STARTED: Duration = Duration::from_secs(600);
 /// The gain the mock starts with, and the one its idle knob turns it to.
 const DEFAULT_GAIN: f32 = 0.5;
 /// The latency the mock reports, in the field the host assumes holds it.
@@ -173,7 +171,7 @@ fn vst2_env() -> Arc<PluginEnv> {
         name: "Suhina Test Gain".into(),
         vendor: "Suhina".into(),
         version: "1".into(),
-        features: vec!["audio-effect".into()],
+        features: vec!["audio-effect".into(), "stereo".into()],
         replaces: Vec::new(),
         ara: false,
     };
@@ -221,10 +219,12 @@ fn project() -> Project {
                 inputs: Vec::new(),
                 id: Default::default(),
                 name: "Suhina Test Gain".into(),
-                kind: DeviceKind::Vst2 { id: 0x5368_5447 },
+                kind: DeviceKind::Vst2 { id: 0x5368_5447, inputs: None },
                 enabled: true,
                 state: Some(state.into()),
                 params: Vec::new(),
+                hidden_params: Vec::new(),
+                knob_params: Vec::new(),
                 clip_host: false,
                 extensions: Extensions::default(),
                 automation: Vec::new(),
@@ -262,6 +262,39 @@ fn saved_gain(project: &Project) -> Option<f32> {
     Some(f32::from_le_bytes(bytes))
 }
 
+/// Only the stereo entry runs. Resolving by id alone would try the missing mono library first.
+#[test]
+fn playback_and_rendering_use_the_selected_vst2_build() {
+    let mut env = vst2_env();
+    let catalog = &mut Arc::get_mut(&mut env).unwrap().catalog;
+    let stereo = catalog.plugins().next().unwrap().clone();
+    let mut mono = stereo.clone();
+    mono.path = "missing-mono".into();
+    mono.path.set_extension(if cfg!(target_os = "macos") {
+        "vst"
+    } else if cfg!(windows) {
+        "dll"
+    } else {
+        "so"
+    });
+    mono.features = vec!["audio-effect".into(), "mono".into()];
+    catalog.insert(mono.path.clone(), vec![mono]);
+    catalog.insert(stereo.path.clone(), vec![stereo]);
+
+    let mut project = project();
+    project.channels[0].devices[0].kind = DeviceKind::Vst2 { id: 0x5368_5447, inputs: Some(Vst2Inputs::Stereo) };
+    project.assign_ids().unwrap();
+    let mut renderer = Renderer::stopped(&project, &AudioPool::new(), SR, suhina_session::devices()).unwrap();
+    let mut session = Session::new(project);
+    session.attach_player(Player::new(renderer.controller(), None));
+    session.rack_mut().set_env(env.clone());
+    session.wait_for_plugins();
+    let heard = session.execute("device.plugin", &json!({ "track": 1, "device": 0 })).unwrap();
+    assert_eq!(heard["status"], "running", "{heard}");
+    let rendered = start_offline(session.project(), session.audio(), &env, SR);
+    assert_eq!(rendered.running(), 1, "{:?}", rendered.notices);
+}
+
 /// The central test of #1066: a project naming a VST2 plug-in that only exists as VST2 opens,
 /// the installed plug-in loads with its saved settings, plays with them, and the state read
 /// back is the settings, unchanged, to save.
@@ -278,7 +311,7 @@ fn a_project_s_vst2_plug_in_plays_with_its_saved_settings() {
     let device = json!({ "track": 1, "device": 0 });
     // The device is found and starts — the direct host, no VST3 or CLAP copy standing in.
     // The start itself is bounded by the launch's timeout, so this only waits for its answer.
-    session.wait_for_plugins(STARTED);
+    session.wait_for_plugins();
     let heard = session.execute("device.plugin", &device).unwrap();
     assert_eq!(heard["status"], "running", "the device got going: {heard}");
     assert_eq!(heard["plugin"]["found"], "itself", "the VST2 plug-in itself, not a stand-in: {heard}");
@@ -387,7 +420,15 @@ fn the_mock_s_embedded_editor_opens_and_takes_its_placement() {
     }
     let (width, height) = plugin.open_editor_embedded(parent.id()).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((width, height), EDITOR_SIZE, "the size the rect declared");
-    let placement = suhina_plugins::Placement { x: 0, y: 0, clip_x: 0, clip_y: 0, clip_width: 100, clip_height: 100 };
+    let placement = suhina_plugins::Placement {
+        x: 0,
+        y: 0,
+        clip_x: 0,
+        clip_y: 0,
+        clip_width: 100,
+        clip_height: 100,
+        menus: [[0; 4]; 4],
+    };
     assert!(plugin.place_editor(placement).unwrap_or_else(|e| panic!("{e}")), "the placement went out");
     assert!(plugin.fit_editor(EDITOR_SIZE.0, EDITOR_SIZE.1).unwrap_or_else(|e| panic!("{e}")), "the fit went out");
     plugin.close_editor().unwrap_or_else(|e| panic!("{e}"));

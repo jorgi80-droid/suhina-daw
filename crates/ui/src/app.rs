@@ -8,6 +8,7 @@
 
 mod actions;
 mod application_bar;
+mod ara_cache;
 mod audio_settings;
 mod background;
 mod browser_panel;
@@ -24,14 +25,18 @@ pub mod folder_drop_dialog;
 mod group_removal_dialog;
 mod keys;
 pub mod loading_dialog;
+mod memory_trace;
 mod menu_bar;
 pub mod menus;
 pub mod missing_files;
 pub mod name_clash_dialog;
+mod pad_controller;
+mod plugin_configure_dialog;
 mod plugin_host;
 pub mod project_dialog;
 mod quick_add;
 mod running_copies;
+mod source_editor;
 pub mod splash;
 pub mod start_panel;
 mod tabs;
@@ -48,15 +53,15 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Id, Key, Pos2, Rect, Sense, Ui, Vec2};
 use serde_json::{Value, json};
-use suhina_engine::model::{ClipId, TrackId};
+use suhina_engine::model::{ClipId, DeviceId, TrackId};
 use suhina_session::{CommandKind, ExportGather, PluginStatus, ProjectId, Projects, Session};
 
 use crate::app::export_dialog::{ExportChoice, ExportDialog, ExportJob};
 use crate::app::folder_drop_dialog::FolderDropChoice;
 use crate::app::name_clash_dialog::NameClashChoice;
 use crate::app::project_dialog::{
-    AboutChoice, AgentChoice, AraEditsChoice, Choice, DialogState, Lists, RecoveryChoice, SaveChoice, SavePrompt,
-    UnsavedChoice,
+    AboutChoice, AgentChoice, AraEditsChoice, Choice, DialogState, Lists, RecoveryChoice, SaveChoice, SaveFormat,
+    SavePrompt, UnsavedChoice,
 };
 use crate::app::start_panel::{AudioSummary, StartChoice, StartState};
 use crate::arrangement::arrangement_view::{self, ArrangementViewState};
@@ -84,7 +89,6 @@ use crate::settings::{
 
 use self::actions::*;
 use self::browser_panel::*;
-#[cfg(test)]
 use self::control_bar::ram_text;
 use self::drops::*;
 use self::keys::*;
@@ -136,6 +140,39 @@ pub enum NewProject {
     Template(PathBuf),
 }
 
+enum AraWork {
+    // Let the window present the destination before reading the native editor's archive.
+    Opening {
+        spec: String,
+        announced: bool,
+    },
+    // The editor's edit is read on a thread of the rack's; `answer` is `None` until the
+    // editor was free to be asked. The window thread never waits for its host.
+    Reading {
+        spec: String,
+        selected: Option<usize>,
+        answer: Option<std::sync::mpsc::Receiver<Option<suhina_session::AraCapture>>>,
+    },
+    Rendering(std::sync::mpsc::Receiver<Result<suhina_session::AraRender, String>>),
+}
+
+struct RenderingAra {
+    progress: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    source: String,
+    destination: Option<String>,
+    project: ProjectId,
+    track: TrackId,
+    clip: ClipId,
+    work: AraWork,
+}
+
+struct RunningScan {
+    receive: std::sync::mpsc::Receiver<ScanDone>,
+    progress: std::sync::Arc<suhina_plugins::scan::ScanProgress>,
+    started: std::time::Instant,
+}
+
 /// A finished plug-in scan: the library with its new catalog, and how many files were read and
 /// failed, or why the scan could not run.
 struct ScanDone {
@@ -149,10 +186,22 @@ const BROWSER_HANDLE: f32 = 4.0;
 /// in seconds (`docs/spec/ui-session-view.md` › Between the views).
 const SWITCH_HOVER: f64 = 0.5;
 
+/// A quick-add waiting on sample decoding: the track it targets (`None` for a new track) and
+/// the name the status bar calls what was added.
+#[derive(Debug, Clone)]
+struct QuickAddDrop {
+    name: String,
+    track: Option<TrackId>,
+}
+
 /// A drop whose samples are being decoded on another thread before its commands run.
 struct PendingDrop {
     project: Option<ProjectId>,
     commands: Vec<(&'static str, serde_json::Value)>,
+    /// The kit, pad or Sampler the commands target, checked when decoding finishes.
+    guards: Vec<DropGuard>,
+    /// A palette choice whose samples are being decoded, to finish as the palette does.
+    quick_add: Option<QuickAddDrop>,
     /// Each decoded file (a Stems file once per audio track, with its stream number).
     decoded: std::sync::mpsc::Receiver<Vec<DecodedDrop>>,
 }
@@ -165,9 +214,38 @@ struct Stash {
     view: SessionViewState,
     arrangement: Option<ArrangementViewState>,
     selected_device: Option<(TrackId, detail_view::DeviceAt)>,
+    device_focus: bool,
+    device_picks: Vec<(TrackId, detail_view::DeviceAt)>,
+    /// The project's edit count when the picks were stashed: a project changed while inactive
+    /// can have moved a device into a picked index.
+    device_changes: u64,
+    piano_roll: PianoRollState,
     revision: u64,
     timeline: Option<(u64, Folds, Timeline)>,
     waveforms: std::sync::Arc<crate::kit::waveform::Waveforms>,
+}
+
+/// The piano roll's settings that belong to the window, not a project or clip: they stay as they
+/// are while tabs switch, as the note tools' and quantise's docs say.
+struct PianoRollWindow {
+    quantize: crate::detail::piano_roll::QuantizeSettings,
+    tools: crate::detail::midi_tools::ToolSettings,
+    tools_open: bool,
+    tools_tab: crate::detail::midi_tools::ToolsTab,
+    transform: crate::detail::midi_tools::Transform,
+}
+
+impl Default for PianoRollWindow {
+    fn default() -> Self {
+        Self {
+            quantize: crate::detail::piano_roll::QuantizeSettings::default(),
+            tools: crate::detail::midi_tools::ToolSettings::default(),
+            // `PianoRollState` starts with the tools part open.
+            tools_open: true,
+            tools_tab: crate::detail::midi_tools::ToolsTab::default(),
+            transform: crate::detail::midi_tools::Transform::default(),
+        }
+    }
 }
 
 /// A clip carried from one view to the other with the mouse: where it comes from, and its name
@@ -418,6 +496,21 @@ struct AutoArm {
     armed: std::collections::BTreeMap<ProjectId, TrackId>,
 }
 
+/// What a save did: wrote the file, started a worker for a DAWproject copy, or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveResult {
+    Saved,
+    Pending,
+    Failed,
+}
+
+/// A DAWproject copy being packaged off the window thread.
+struct SaveWorker {
+    path: PathBuf,
+    result: std::sync::mpsc::Receiver<Result<Vec<String>, String>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
 pub struct App {
     color_window: color_window::ColorWindow,
     background: background::Background,
@@ -427,6 +520,8 @@ pub struct App {
     /// The project whose view state is in the fields below; others are in `stashes`.
     shown_project: Option<ProjectId>,
     stashes: HashMap<ProjectId, Stash>,
+    /// The live input was told how to wake the window for a mapped MIDI note.
+    launch_notes_wake: bool,
     /// A dropped file waiting for the user to choose a new tab or replace.
     open_prompt: Option<PathBuf>,
     /// A zipped project waiting for the person to say where to unpack it.
@@ -469,6 +564,9 @@ pub struct App {
     quit_now: bool,
     /// Projects whose state checks are still on control workers before the save prompt.
     quit_checks: Option<Vec<ProjectId>>,
+    /// A close request waited for the source editor's unsaved-text question: once the editor
+    /// closes, the close goes on.
+    quit_after_source_editor: bool,
     /// Until when frames keep coming after the last transport command ran.
     actions_settle: Option<std::time::Instant>,
     /// The window is closing: the projects being let go of and since when; it closes once they
@@ -519,8 +617,9 @@ pub struct App {
     waveforms: std::sync::Arc<crate::kit::waveform::Waveforms>,
     /// The plug-in library as Settings shows it, and a scan running in the background.
     plugins: PluginsView,
-    plugins_read: bool,
-    scan: Option<std::sync::mpsc::Receiver<ScanDone>>,
+    scan: Option<RunningScan>,
+    rendering_ara: Option<RenderingAra>,
+    ara_cache: ara_cache::Cache,
     /// Which keys run which action, and whether that changed and should be saved.
     keymap: Keymap,
     keymap_changed: bool,
@@ -536,16 +635,18 @@ pub struct App {
     detail_redraw: bool,
     /// The arrangement clip the plug-ins that edit clips (ARA) on its track were last told is
     /// selected, and the one whose ARA editor was last opened on its own when it was selected:
-    /// once per clip, so an editor the user closes stays closed.
-    ara_told: Option<(TrackId, Option<ClipId>)>,
+    /// once per clip and device, so closing one editor does not suppress another. The device is
+    /// its stable id: moving it in the chain does not make it a different editor.
+    ara_told: Option<(TrackId, ClipId, DeviceId)>,
     /// The clip whose ARA editor the user closed while it was shown: not opened again on its
     /// own until another clip is shown or Alt+M asks (#719).
-    ara_opened: Option<(TrackId, ClipId)>,
+    ara_opened: Option<(TrackId, ClipId, DeviceId)>,
+    ara_stage: Option<(ProjectId, TrackId, ClipId, DeviceId)>,
     /// The clip whose ARA editor was open last frame, and when the editor was last asked to
     /// open for which clip (seconds of the window's clock): a refused or lost open is asked
     /// again a second later, as a plug-in that is busy or reloading misses it (#719).
-    ara_was_open: Option<(TrackId, ClipId)>,
-    ara_open_asked: Option<((TrackId, ClipId), f64)>,
+    ara_was_open: Option<(TrackId, ClipId, DeviceId)>,
+    ara_open_asked: Option<((TrackId, ClipId, DeviceId), f64)>,
     /// The clip whose ARA editor a double-click asked for: the editor opens on its own only for
     /// it, never for a clip only selected (#916).
     ara_armed: Option<(TrackId, ClipId)>,
@@ -691,9 +792,20 @@ pub struct App {
     save_prompt: Option<SavePrompt>,
     /// The export dialog (File › Export…) while it shows.
     export_dialog: Option<ExportDialog>,
+    /// The last dialog settings of an export in this project, with whether they still come back
+    /// after its job finishes. Cancel clears them; another project opening Export keeps them
+    /// only to show a running job while it runs.
+    export_form: Option<exports::RememberedExport>,
+    /// A Faust device's source editor while it shows.
+    source_editor: Option<source_editor::SourceEditor>,
+    /// The track a Faust device is being added to while the file picker is open.
+    faust_pick_track: Option<TrackId>,
     /// The export running on its worker (ADR 0011's previews, the scan's thread): the result
-    /// lands here, and the dialog stays up showing Exporting… until it does.
+    /// lands here, and the dialog stays up showing its progress until it does.
     export: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+    /// How far the running export got, shared with its worker (and created before the gather,
+    /// so a dialog opened over a preparing export has a snapshot of its own).
+    export_progress: Option<std::sync::Arc<suhina_session::ExportProgress>>,
     /// The project the running export belongs to, its name as it stood at the launch: the
     /// feedback names it whatever tab shows after, and once it is closed, too.
     export_project: Option<(ProjectId, String)>,
@@ -701,6 +813,8 @@ pub struct App {
     /// the project's id, the job, the deadline the one-second read wait keeps, and the
     /// project's name at the launch, for the feedback that outlives the tab.
     export_gather: Option<(suhina_session::ProjectId, ExportJob, std::time::Instant, String)>,
+    /// A DAWproject copy packaging on its worker; its result is taken each frame.
+    save_worker: Option<SaveWorker>,
     /// Help › About Suhina is open.
     about_open: bool,
     /// A theme package whose theme is here already, by its file and the theme's name, waiting
@@ -747,6 +861,9 @@ pub struct App {
     map_window: MapWindow,
     /// Samples Copy to folder… copies once the system's dialog has picked the folder (#865).
     copy_to: Vec<PathBuf>,
+    /// The Instrument (track and device) Fit folder… fits once the system's dialog has picked
+    /// the folder.
+    fit_folder_target: Option<serde_json::Value>,
     /// Samples a drag carried out of every Suhina window, for the desktop app to hand the
     /// system as a drag of files the file manager copies (#865).
     drag_out: Option<Vec<PathBuf>>,
@@ -760,9 +877,18 @@ pub struct App {
     /// The device whose expanded panel is open over the main area this frame, as the detail
     /// area found it (ADR 0021 › Amendment: device panels, 6).
     expanded_panel: Option<(TrackId, detail_view::DeviceBox)>,
+    /// The plug-in device whose Configure dialog the detail area found open this frame.
+    plugin_configure: Option<(TrackId, detail_view::DeviceBox)>,
+    /// The project the Configure dialog was opened in. A project opened or switched to closes it:
+    /// its track and device places would otherwise name a device in the new project.
+    plugin_configure_project: Option<ProjectId>,
     sample_drops: Vec<crate::detail::device_canvas::SampleTarget>,
+    /// A drum kit's pads under the pointer this frame, for a sample dropped on one.
+    pad_drops: Vec<crate::detail::device_canvas::PadTarget>,
     /// The piano roll a selected MIDI clip shows in the detail area.
     piano_roll: PianoRollState,
+    /// The piano roll settings that stay with the window while tabs switch.
+    piano_roll_window: PianoRollWindow,
     /// The audio editor's zoom and scroll, for the audio clip it shows.
     audio_editor: crate::detail::audio_editor::AudioEditorState,
     /// Whether the audio editor drew its reset dialog in the last frame: it holds the keys and the
@@ -781,6 +907,11 @@ pub struct App {
     /// bar shows it and once a second is often enough for a number that moves that slowly.
     ram: Option<u64>,
     next_ram: Option<f64>,
+    /// The memory last written to the trace and when ([`memory_trace::worth_tracing`]).
+    traced_ram: Option<(u64, f64)>,
+    /// The list of loaded plug-ins last written to the trace, without its memory
+    /// ([`memory_trace::loaded_lines`]).
+    traced_plugins: Option<String>,
     /// The CPU load the control bar shows instead of the engine's, in per mille: a fixed figure
     /// for renders (`hold_cpu`).
     held_cpu: Option<u32>,
@@ -818,6 +949,13 @@ pub struct App {
     agent_answers: Vec<(u64, bool)>,
     agents: Vec<(u64, String)>,
     agent_disconnects: Vec<u64>,
+    /// A Remember decision answer for agents, kept only until the last project closes, the
+    /// person disconnects an agent or turns agents off, or Suhina quits.
+    agent_remembered: Option<bool>,
+    /// The Remember decision box of the agent question on screen.
+    agent_remember: bool,
+    /// A remembered decision ended with the last project; allowed connections must ask again.
+    agent_reask: bool,
 }
 
 impl Default for App {
@@ -838,6 +976,7 @@ impl App {
             background: background::Background::default(),
             shown_project: None,
             stashes: HashMap::new(),
+            launch_notes_wake: false,
             open_prompt: None,
             zip_prompt: None,
             unsaved_prompt: None,
@@ -857,6 +996,7 @@ impl App {
             quit_confirmed: false,
             quit_now: false,
             quit_checks: None,
+            quit_after_source_editor: false,
             actions_settle: None,
             quitting: None,
             missing: crate::app::missing_files::MissingFiles::default(),
@@ -882,8 +1022,9 @@ impl App {
             touched_lanes: Vec::new(),
             waveforms: std::sync::Arc::default(),
             plugins: PluginsView::default(),
-            plugins_read: false,
             scan: None,
+            rendering_ara: None,
+            ara_cache: ara_cache::Cache::default(),
             keymap: Keymap::default(),
             keymap_changed: false,
             detail_showing: detail_view::Showing::Devices,
@@ -891,6 +1032,7 @@ impl App {
             detail_redraw: false,
             ara_told: None,
             ara_opened: None,
+            ara_stage: None,
             ara_was_open: None,
             ara_open_asked: None,
             ara_armed: None,
@@ -956,9 +1098,14 @@ impl App {
             pick_request: None,
             save_prompt: None,
             export_dialog: None,
+            export_form: None,
+            source_editor: None,
+            faust_pick_track: None,
             export: None,
+            export_progress: None,
             export_project: None,
             export_gather: None,
+            save_worker: None,
             about_open: false,
             theme_import: None,
             folder_move: None,
@@ -978,13 +1125,18 @@ impl App {
             sample_map: crate::browser::sample_map_panel::Panel::default(),
             map_window: MapWindow::default(),
             copy_to: Vec::new(),
+            fit_folder_target: None,
             drag_out: None,
             system_separate: None,
             pending_drop: None,
             detail_drop: None,
             expanded_panel: None,
+            plugin_configure: None,
+            plugin_configure_project: None,
             sample_drops: Vec::new(),
+            pad_drops: Vec::new(),
             piano_roll: PianoRollState::default(),
+            piano_roll_window: PianoRollWindow::default(),
             audio_editor: crate::detail::audio_editor::AudioEditorState::default(),
             audio_reset_shown: false,
             transients_waiting: Vec::new(),
@@ -994,6 +1146,8 @@ impl App {
             ram: None,
             held_cpu: None,
             next_ram: None,
+            traced_ram: None,
+            traced_plugins: None,
             effects_when_still: false,
             audio_traced: (0, 0, 0, 0, 0, 0),
             render_threads_applied: None,
@@ -1011,18 +1165,35 @@ impl App {
             agent_answers: Vec::new(),
             agents: Vec::new(),
             agent_disconnects: Vec::new(),
+            agent_remembered: None,
+            agent_remember: false,
+            agent_reask: false,
         }
     }
 
     /// Asks the person whether to let `client`, an agent that has connected as `connection`,
     /// work on the open projects (ADR 0028); the answer comes back from
-    /// [`App::take_agent_answers`].
+    /// [`App::take_agent_answers`]. A remembered decision answers without showing a question.
     pub fn ask_agent(&mut self, connection: u64, client: String) {
-        self.agent_asks.push((connection, client));
+        if !self.settings.agents {
+            self.agent_remembered = None;
+            self.agent_remember = false;
+        } else if self.projects.active().is_none() {
+            self.expire_agent_decision();
+        }
+        if let Some(allow) = self.agent_remembered {
+            self.agent_answers.push((connection, allow));
+        } else {
+            self.agent_asks.push((connection, client));
+        }
     }
 
-    /// A connection ended: its question, if still open, goes away.
+    /// A connection ended: its question, if still open, goes away. If it was the question on
+    /// screen, its Remember decision box is cleared for the next connection's question.
     pub fn agent_gone(&mut self, connection: u64) {
+        if self.agent_asks.first().is_some_and(|(c, _)| *c == connection) {
+            self.agent_remember = false;
+        }
         self.agent_asks.retain(|(c, _)| *c != connection);
     }
 
@@ -1036,9 +1207,32 @@ impl App {
         self.agents = agents;
     }
 
-    /// The agents the person disconnected from the control bar since the last call.
+    /// The agents the person disconnected from the control bar since the last call. A
+    /// disconnect forgets a remembered agent decision, so the next agent asks again.
     pub fn take_agent_disconnects(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.agent_disconnects)
+        let disconnects = std::mem::take(&mut self.agent_disconnects);
+        if !disconnects.is_empty() {
+            self.agent_remembered = None;
+            self.agent_remember = false;
+        }
+        disconnects
+    }
+
+    /// Whether a remembered agent decision ended with the last project, so allowed connections
+    /// must ask again before their next work.
+    pub fn take_agent_reask(&mut self) -> bool {
+        std::mem::take(&mut self.agent_reask)
+    }
+
+    /// Ends a remembered agent decision with its project: an allowed remembered decision makes
+    /// current connections ask again; a remembered Deny just goes.
+    fn expire_agent_decision(&mut self) {
+        let allowed = self.agent_remembered == Some(true);
+        self.agent_remembered = None;
+        self.agent_remember = false;
+        if allowed {
+            self.agent_reask = true;
+        }
     }
 
     /// The projects changed outside the window's own commands (an agent's, ADR 0028): what the
@@ -1100,6 +1294,8 @@ impl App {
     /// Opens `session` in a new tab or in place of the active project, and makes it active.
     /// Returns its id, or `None` when no more projects can be open (the status bar says why).
     pub fn open_project(&mut self, session: Session, warnings: &[String], how: OpenAs) -> Option<ProjectId> {
+        // A render belongs to the project being replaced; let it stop before its folder goes.
+        self.cancel_ara_render();
         let mut replaced = None;
         if how == OpenAs::Replace
             && let Some(active) = self.projects.active()
@@ -1110,6 +1306,11 @@ impl App {
             self.closed.push(active);
             if self.shown_project == Some(active) {
                 self.shown_project = None;
+            }
+            if self.projects.ids().is_empty() {
+                // Replacing the last project closes it: a remembered agent decision does not
+                // carry over to the replacement.
+                self.expire_agent_decision();
             }
         }
         self.stash_shown();
@@ -1213,7 +1414,10 @@ impl App {
             match suhina_session::zipped_project(&path) {
                 Ok(Some(found)) => self.zip_prompt = Some(tabs::ZipPrompt::new(path, found)),
                 Ok(None) => {
-                    self.status = Status::Error(format!("{} holds no project (.flp, .als or .suhina)", path.display()))
+                    self.status = Status::Error(format!(
+                        "{} holds no project (.flp, .als, .suhina or .dawproject)",
+                        path.display()
+                    ))
                 }
                 Err(e) => self.status = Status::Error(e),
             }
@@ -1364,6 +1568,16 @@ impl App {
         if !requested && self.quit_checks.is_none() {
             return;
         }
+        // The source editor's unsaved text holds the window open too: the next close asks the
+        // editor, which closes (or keeps editing) before the quit goes on.
+        if self.source_editor.as_ref().is_some_and(|editor| editor.text != editor.original) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_after_source_editor = true;
+            if let Some(editor) = &mut self.source_editor {
+                editor.confirm_close = true;
+            }
+            return;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         if !self.unsaved_prompt_open() {
             let mut pending = self.quit_checks.take().unwrap_or_else(|| self.projects.ids());
@@ -1386,7 +1600,14 @@ impl App {
     /// Every project was answered for: their backups are written, and they are let go of while
     /// the window says so ([`closing_dialog`]); it closes once they are, or after [`QUIT_WAIT`].
     fn start_quitting(&mut self, ctx: &egui::Context) {
+        self.cancel_ara_render();
+        // A DAWproject copy already being packaged finishes before the process goes; its
+        // temporary file is renamed whole or not at all.
+        if let Some(worker) = self.save_worker.take() {
+            let _ = worker.handle.join();
+        }
         let _finished_in_time = self.finish_backups();
+        self.quit_after_source_editor = false;
         // Embedded plug-in editors are windows of their own and would cover the dialog.
         self.place_editors(&[]);
         self.quitting = Some((std::time::Instant::now(), self.projects.let_go_all()));
@@ -1406,7 +1627,7 @@ impl App {
         }
         match self.own_file(leaving.project) {
             Some(path) => {
-                if self.save_to(&path, false) {
+                if matches!(self.save_to(&path, false, None), SaveResult::Saved) {
                     self.leave(leaving);
                 }
             }
@@ -1544,6 +1765,33 @@ impl App {
     /// shows.
     pub fn selected_tracks(&self) -> &[TrackId] {
         &self.arrangement.selected_tracks
+    }
+
+    /// Writes the memory to the trace when it is due ([`memory_trace::worth_tracing`]): the
+    /// total with the window's own share and the hosts', what the window can count of its own,
+    /// and the list of loaded plug-ins by host process. The list is also written whenever it
+    /// changes (a plug-in started, stopped, or in another process).
+    fn trace_memory(&mut self, ctx: &egui::Context, own: Option<u64>, hosts: &[(u32, u64)]) {
+        let now = ctx.time();
+        let due = self.ram.is_some_and(|total| memory_trace::worth_tracing(self.traced_ram, total, now));
+        if let Some(total) = self.ram.filter(|_| due) {
+            self.traced_ram = Some((total, now));
+            suhina_plugins::trace!(
+                "app memory: {} in all, the app {}, {} {}",
+                ram_text(total),
+                own.map_or_else(|| "unknown".to_string(), ram_text),
+                memory_trace::counted(hosts.len(), "host", "hosts"),
+                ram_text(hosts.iter().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes))),
+            );
+            suhina_plugins::trace!("app memory parts: {}", memory_trace::Parts::gather(&self.projects, ctx).text());
+        }
+        let (lines, shape) = memory_trace::loaded_lines(&memory_trace::loaded_plugins(&self.projects), hosts);
+        if due || self.traced_plugins.as_deref() != Some(shape.as_str()) {
+            self.traced_plugins = Some(shape);
+            for line in lines {
+                suhina_plugins::trace!("loaded plug-ins: {line}");
+            }
+        }
     }
 
     /// Shows `bytes` as the program's RAM from now on and never measures it, so that renders of
@@ -1727,6 +1975,7 @@ impl App {
         self.arrangement.waveform_appearance = settings.view.waveform;
         self.arrangement.audio_color_strength = settings.view.audio_color_strength;
         self.arrangement.header_color_strength = settings.view.header_color_strength;
+        self.arrangement.header_buttons = settings.view.track_buttons;
         if settings.map_window {
             self.sample_map.set_window(true, &mut self.browser);
         }
@@ -2182,6 +2431,7 @@ impl App {
                 folder => PathBuf::from(folder),
             }),
             PickField::IrFolder => Some(self.ir_folder()),
+            PickField::FaustFile => Some(self.projects_folder()),
             PickField::TemplatesFolder | PickField::StartTemplate => Some(self.templates_folder()),
             PickField::SaveFolder => self.save_prompt.as_ref().and_then(|p| folder_of(&p.folder)),
             // The export dialog's file, opening in the folder its text names.
@@ -2196,6 +2446,7 @@ impl App {
             PickField::BrowserFolder
             | PickField::McpWriteFolder
             | PickField::CopyToFolder
+            | PickField::InstrumentFitFolder
             | PickField::PluginFolder
             | PickField::BackgroundImage
             | PickField::ThemePackage => None,
@@ -2211,6 +2462,16 @@ impl App {
 
     /// Puts a path chosen in the system's dialog where it was asked for: a setting, the save
     /// prompt's folder, a project to open, a folder for the browser, or a plug-in folder.
+    /// Asks for the `.dsp` of a Faust device for `track`, or the selected track.
+    pub(super) fn ask_faust_device(&mut self, track: Option<TrackId>) {
+        let Some(track) = track.or_else(|| self.selected_track()) else {
+            self.status = Status::Hint("Select a track before adding a Faust device".into());
+            return;
+        };
+        self.faust_pick_track = Some(track);
+        self.ask_pick(PickField::FaustFile);
+    }
+
     pub fn set_picked(&mut self, field: PickField, path: PathBuf) {
         let text = path.display().to_string();
         match field {
@@ -2261,6 +2522,25 @@ impl App {
                 }
                 return;
             }
+            PickField::FaustFile => {
+                let Some(track) = self.faust_pick_track.take().or_else(|| self.selected_track()) else {
+                    self.status = Status::Hint("Select a track before adding a Faust device".into());
+                    return;
+                };
+                match self.projects.execute("device.addFaust", &json!({ "track": track.0, "path": text })) {
+                    Ok(result) => {
+                        self.show_devices_of(track);
+                        let name = result["name"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .unwrap_or_else(|| text.clone());
+                        self.status = Status::Done(format!("Added the Faust device {name}"));
+                    }
+                    Err(e) => self.status = Status::Error(e.message().to_owned()),
+                }
+                return;
+            }
             PickField::OpenProject => {
                 self.project_dialog = None;
                 self.request_open(path);
@@ -2276,8 +2556,16 @@ impl App {
                 }
                 return;
             }
+            PickField::InstrumentFitFolder => {
+                if let Some(mut params) = self.fit_folder_target.take() {
+                    params["path"] = json!(text);
+                    self.run(&Action::new("instrument.fitFolder", params));
+                }
+                return;
+            }
             PickField::BrowserFolder => {
-                match self.projects.execute("library.addFolder", &json!({ "folder": text })) {
+                let content = self.browser.new_folder_content.name();
+                match self.projects.execute("library.addFolder", &json!({ "folder": text, "content": content })) {
                     Ok(_) => {
                         self.browser.relist();
                         self.status = Status::Done(format!("Added {text} to the browser"));
@@ -2350,7 +2638,7 @@ impl App {
         match self.own_file(id) {
             Some(path) if !ask => {
                 if !collect || self.collect_into(&path) {
-                    self.save_to(&path, false);
+                    let _ = self.save_to(&path, false, None);
                 }
             }
             own => {
@@ -2363,6 +2651,8 @@ impl App {
                     folder: folder.display().to_string(),
                     focus: true,
                     collect,
+                    format: SaveFormat::Suhina,
+                    replace: None,
                 });
             }
         }
@@ -2378,12 +2668,55 @@ impl App {
         let Some(id) = self.projects.active() else { return };
         let name = self.projects.name(id).unwrap_or("Template").to_string();
         let folder = self.templates_folder().display().to_string();
-        self.save_prompt = Some(SavePrompt { template: true, name, folder, focus: true, collect: false });
+        self.save_prompt = Some(SavePrompt {
+            template: true,
+            name,
+            folder,
+            focus: true,
+            collect: false,
+            format: SaveFormat::Suhina,
+            replace: None,
+        });
     }
 
-    /// Runs `project.save` on the active project; a template is a copy. Returns whether it was
-    /// saved.
-    fn save_to(&mut self, path: &Path, template: bool) -> bool {
+    /// Runs `project.save` on the active project; a template is a copy. A DAWproject copy's
+    /// packaging runs on a worker, so the window keeps painting while its audio is deflated.
+    fn save_to(&mut self, path: &Path, template: bool, format: Option<&str>) -> SaveResult {
+        let dawproject = format == Some("dawproject")
+            || (format.is_none()
+                && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("dawproject")));
+        if dawproject {
+            if template {
+                self.status = Status::Error("a template is a Suhina project, not a DAWproject copy".into());
+                return SaveResult::Failed;
+            }
+            if self.save_worker.is_some() {
+                self.status = Status::Hint("A save is already running".into());
+                return SaveResult::Failed;
+            }
+            let Some(id) = self.projects.active() else {
+                self.status = Status::Error("no project is open".into());
+                return SaveResult::Failed;
+            };
+            let Some(session) = self.projects.get_mut(id) else {
+                self.status = Status::Error("no project is open".into());
+                return SaveResult::Failed;
+            };
+            let prepared = match session.prepare_dawproject(path.to_path_buf()) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    self.status = Status::Error(e.message().to_owned());
+                    return SaveResult::Failed;
+                }
+            };
+            let (sender, result) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = sender.send(prepared.write());
+            });
+            self.save_worker = Some(SaveWorker { path: path.to_path_buf(), result, handle });
+            self.status = Status::Hint(format!("Saving {}…", path.display()));
+            return SaveResult::Pending;
+        }
         let params = json!({ "path": path.display().to_string(), "copy": template });
         match self.projects.execute("project.save", &params) {
             Ok(saved) => {
@@ -2393,17 +2726,47 @@ impl App {
                 if !template {
                     self.saved_path = Some(written);
                 }
-                true
+                SaveResult::Saved
             }
             Err(e) => {
                 self.status = Status::Error(e.message().to_owned());
-                false
+                SaveResult::Failed
+            }
+        }
+    }
+
+    /// Takes the result of a DAWproject copy's worker, if it has finished.
+    fn poll_save_worker(&mut self) {
+        let Some(worker) = self.save_worker.take() else { return };
+        match worker.result.try_recv() {
+            Ok(Ok(warnings)) => {
+                let _ = worker.handle.join();
+                let what = format!("Saved a copy {}", worker.path.display());
+                self.status = if warnings.is_empty() {
+                    Status::Done(what)
+                } else {
+                    Status::Hint(format!("{what}. Warnings: {}", warnings.join("; ")))
+                };
+            }
+            Ok(Err(e)) => {
+                let _ = worker.handle.join();
+                self.status = Status::Error(e);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => self.save_worker = Some(worker),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let _ = worker.handle.join();
+                self.status = Status::Error("the save worker stopped before it wrote the file".into());
             }
         }
     }
 
     /// The project dialog and the save prompt, over the window, and what was chosen in them.
     fn project_dialogs(&mut self, ui: &Ui, window: Rect) {
+        self.poll_save_worker();
+        // Keep painting while a copy packages, so its result is taken as soon as it is there.
+        if self.save_worker.is_some() {
+            ui.ctx().request_repaint();
+        }
         let name = self.projects.active().and_then(|id| self.projects.name(id)).unwrap_or("the project").to_string();
         match self.missing.panel(ui, window, &name) {
             Some(crate::app::missing_files::Outcome::Apply(files)) => self.relink(files),
@@ -2428,12 +2791,29 @@ impl App {
         if let Some(mut prompt) = self.save_prompt.take() {
             match project_dialog::show_save(ui, window, &mut prompt) {
                 Some(SaveChoice::Save(path)) => {
-                    let collected = !prompt.collect || self.collect_into(&path);
-                    let saved = collected && self.save_to(&path, prompt.template);
-                    if let Some(leaving) = self.save_then.take()
-                        && saved
-                    {
-                        self.leave(leaving);
+                    // A DAWproject write is a copy and cannot satisfy Save-before-quit; ask for
+                    // the Suhina file before spending a packaging pass on it.
+                    if prompt.format == SaveFormat::Dawproject && self.save_then.is_some() {
+                        prompt.format = SaveFormat::Suhina;
+                        project_dialog::retarget_name(&mut prompt.name, SaveFormat::Suhina);
+                        prompt.replace = None;
+                        self.save_prompt = Some(prompt);
+                        self.status = Status::Hint("Save the project as a Suhina project to quit.".into());
+                    } else {
+                        let collected = !prompt.collect || self.collect_into(&path);
+                        let result = if collected {
+                            self.save_to(&path, prompt.template, Some(prompt.format.extension()))
+                        } else {
+                            SaveResult::Failed
+                        };
+                        match result {
+                            SaveResult::Saved => {
+                                if let Some(leaving) = self.save_then.take() {
+                                    self.leave(leaving);
+                                }
+                            }
+                            SaveResult::Pending | SaveResult::Failed => self.save_then = None,
+                        }
                     }
                 }
                 // Cancelling the name also cancels closing or quitting.
@@ -2445,11 +2825,79 @@ impl App {
                 None => self.save_prompt = Some(prompt),
             }
         }
+        if let Some(mut editor) = self.source_editor.take() {
+            if let Some((track, device)) = editor.reload.clone() {
+                let report = source_editor::device_path(&device).and_then(|path| {
+                    self.projects.session_mut(Some(editor.project)).ok().and_then(|s| s.plugin_report_at(track, &path))
+                });
+                match report.map(|report| report.status) {
+                    Some(PluginStatus::Running) => {
+                        editor.reload = None;
+                        editor.notice = Some("Saved; the device reloaded.".to_owned());
+                        editor.error = None;
+                    }
+                    Some(PluginStatus::Crashed(why)) | Some(PluginStatus::Failed(why)) => {
+                        editor.reload = None;
+                        editor.error = Some(format!("The device did not start: {why}"));
+                    }
+                    Some(PluginStatus::Missing) => {
+                        editor.reload = None;
+                        editor.error = Some("The device's plug-in is missing.".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            match source_editor::show(ui, window, &mut editor) {
+                Some(source_editor::SourceChoice::Save) => {
+                    self.quit_after_source_editor = false;
+                    let params = json!({
+                        "track": editor.track.0,
+                        "device": editor.device,
+                        "id": editor.id,
+                        "source": editor.text,
+                    });
+                    match self.projects.execute_in(Some(editor.project), "device.setFaustSource", &params) {
+                        Ok(result) => {
+                            let unchanged = result["unchanged"].as_bool() == Some(true);
+                            let restarted = result["restarted"].as_bool() == Some(true);
+                            editor.notice = Some(if unchanged {
+                                "No change to save.".to_owned()
+                            } else if restarted {
+                                "Saved; the device is reloading…".to_owned()
+                            } else {
+                                "Saved; the device reloads when the project opens.".to_owned()
+                            });
+                            editor.metadata = result["metadata"].clone();
+                            editor.reload = restarted.then(|| (editor.track, editor.device.clone()));
+                            editor.original.clone_from(&editor.text);
+                            editor.error = None;
+                            editor.confirm_close = false;
+                        }
+                        Err(e) => editor.error = Some(e.message().to_owned()),
+                    }
+                    self.source_editor = Some(editor);
+                }
+                Some(source_editor::SourceChoice::Close) => {
+                    if self.quit_after_source_editor {
+                        self.quit_after_source_editor = false;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Some(source_editor::SourceChoice::KeepEditing) => {
+                    self.quit_after_source_editor = false;
+                    self.source_editor = Some(editor);
+                }
+                None => self.source_editor = Some(editor),
+            }
+        }
         if let Some(mut state) = self.export_dialog.take() {
+            self.fill_export_dialog(&mut state);
             match export_dialog::show_export(ui, window, &mut state) {
-                // The dialog stays up while the export runs on its worker (Exporting…), and a
-                // failure keeps it with its settings.
+                // The dialog stays up while the export runs on its worker (showing its progress),
+                // and a failure keeps it with its settings. Its settings are remembered for the
+                // project so reopening Export shows them again.
                 Some(ExportChoice::Export(job)) => {
+                    self.remember_new_export_dialog(state.clone());
                     self.export_dialog = Some(state);
                     self.start_export(job);
                 }
@@ -2457,9 +2905,15 @@ impl App {
                     self.export_dialog = Some(state);
                     self.ask_pick(PickField::ExportFile);
                 }
-                // The dialog closed: over a gathering export the close cancels the gather;
-                // over a rendering one the worker goes on, its result still taken.
-                Some(ExportChoice::Cancel) => self.cancel_export_gather(),
+                // The dialog closed with Cancel: over a gathering export the gather is cancelled,
+                // over a rendering one its worker is asked to stop at its next block. Over an
+                // idle form there is nothing to cancel; Cancel reverts the next dialog to the
+                // project's defaults.
+                Some(ExportChoice::Cancel) => self.cancel_export(),
+                // Continue in background (or the close button over a rendering export): the
+                // dialog hides and the worker goes on, its result still taken. Its settings are
+                // remembered per project.
+                Some(ExportChoice::Background) => self.remember_export_dialog(state),
                 None => self.export_dialog = Some(state),
             }
         }
@@ -2468,6 +2922,7 @@ impl App {
         let other_dialog = self.unsaved_prompt.is_some()
             || self.save_prompt.is_some()
             || self.project_dialog.is_some()
+            || self.source_editor.is_some()
             || self.ara_prompt.is_some()
             || self.folder_drop.is_some()
             || self.group_removal.is_some()
@@ -2676,18 +3131,29 @@ impl App {
             || self.folder_move.is_some()
             || self.settings_open;
         if !other_dialog && let Some((connection, client)) = self.agent_asks.first().cloned() {
-            match project_dialog::show_agent(ui, window, &client) {
-                Some(AgentChoice::Allow) => {
-                    self.agent_asks.remove(0);
-                    self.agent_answers.push((connection, true));
-                    self.status = Status::Done(format!("{client} may work on the open projects"));
+            let mut remember = self.agent_remember;
+            let choice = project_dialog::show_agent(ui, window, &client, &mut remember);
+            self.agent_remember = remember;
+            if let Some(choice) = choice {
+                let allow = choice == AgentChoice::Allow;
+                let remembered = self.agent_remember;
+                if remembered {
+                    self.agent_remembered = Some(allow);
                 }
-                Some(AgentChoice::Deny) => {
-                    self.agent_asks.remove(0);
-                    self.agent_answers.push((connection, false));
-                    self.status = Status::Done(format!("{client} was not let in"));
+                self.agent_asks.remove(0);
+                self.agent_answers.push((connection, allow));
+                if remembered {
+                    for (pending, _) in self.agent_asks.drain(..) {
+                        self.agent_answers.push((pending, allow));
+                    }
                 }
-                None => {}
+                self.agent_remember = false;
+                self.status = Status::Done(match (allow, remembered) {
+                    (true, false) => format!("{client} may work on the open projects"),
+                    (true, true) => format!("{client} may work on the open projects (remembered)"),
+                    (false, false) => format!("{client} was not let in"),
+                    (false, true) => format!("{client} was not let in (remembered)"),
+                });
             }
         }
         if let Some((action, plugin)) = self.ara_prompt.take() {
@@ -2795,7 +3261,7 @@ impl App {
         }
     }
 
-    /// The name of the plug-in that edits clips which `action` moves or copies to another track
+    /// The names of the plug-ins editing clips which `action` moves or copies to another track
     /// (ADR 0033 step 6), so Keep edits or Copy as new is asked first; `None` otherwise, and for
     /// a move that already says (`ara_edits`).
     fn ara_clips_leaving(&self, action: &Action) -> Option<String> {
@@ -2819,17 +3285,22 @@ impl App {
                 .filter_map(|c| c["clip"].as_u64().and_then(|c| u32::try_from(c).ok()))
                 .collect(),
         };
-        ids.iter().find_map(|id| {
-            let lane = project.arrangement.lanes.iter().find(|l| l.clips.iter().any(|c| c.id.0 == *id))?;
+        let mut names = Vec::new();
+        for name in ids.into_iter().filter_map(|id| {
+            let lane = project.arrangement.lanes.iter().find(|l| l.clips.iter().any(|c| c.id.0 == id))?;
             let track = lane.track?;
             if to == Some(track) {
                 return None;
             }
-            let device = session.ara_device(track)?;
-            let channel = project.track(track)?.channel?;
-            let channel = project.channel(channel)?;
-            channel.devices.get(device).map(|d| d.name.clone())
-        })
+            let device = session.clip_ara_device(track, ClipId(id))?;
+            let channel = project.channel_of_track(track)?;
+            channel.devices.get(device).map(|d| d.name.as_str())
+        }) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        (!names.is_empty()).then(|| names.join(", "))
     }
 
     /// `action` (a clip's move or a selection's) as `clip.moveMany` with `ara_edits` set.
@@ -2884,11 +3355,22 @@ impl App {
     }
 
     /// For tests and renders: waits for the work the window has on other threads, the background
-    /// image being loaded ([`App::wait_for_background`]) and the sample map's layout, so the next
-    /// frame takes in their results. Returns at once when nothing is on the way.
+    /// image being loaded ([`App::wait_for_background`]), the sample map's layout and a
+    /// DAWproject copy being packaged, so the next frame takes in their results. Returns at once
+    /// when nothing is on the way.
     pub fn wait_for_workers(&mut self) {
         self.background.wait();
         self.sample_map.wait_for_workers();
+        // The copy's answer is put back where the next frame's `try_recv` takes it in
+        // (`poll_save_worker`), so that frame sets the status as it does in the app; a worker
+        // gone without answering leaves its receiver disconnected, as it was.
+        if let Some(worker) = self.save_worker.as_mut() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            if let Ok(result) = worker.result.recv() {
+                let _ = sender.send(result);
+            }
+            worker.result = receiver;
+        }
     }
 
     /// A theme file read again after it changed on disk; the window redraws in it if it is the
@@ -3094,6 +3576,54 @@ impl App {
             self.carry = None;
             self.color_history_changed();
         }
+        // Fit folder… asks for the folder first; the pick runs instrument.fitFolder.
+        if action.id == "ui.instrumentFitFolder" {
+            self.fit_folder_target = Some(action.params.clone());
+            self.ask_pick(PickField::InstrumentFitFolder);
+            return;
+        }
+        if action.id == "ui.addFaust" {
+            let track =
+                action.params.get("track").and_then(serde_json::Value::as_u64).map(|track| TrackId(track as u32));
+            self.ask_faust_device(track);
+            return;
+        }
+        if action.id == "ui.editFaustSource" {
+            match self.projects.execute("device.faustSource", &action.params) {
+                Ok(read) => {
+                    let Some(track) = action.params.get("track").and_then(serde_json::Value::as_u64) else {
+                        self.status = Status::Error("the source editor has no track".into());
+                        return;
+                    };
+                    let Some(project) = self.projects.active() else {
+                        self.status = Status::Error("the source editor needs an open project".into());
+                        return;
+                    };
+                    let device = action.params.get("device").cloned().unwrap_or(serde_json::Value::Null);
+                    let name = read["name"].as_str().unwrap_or("Faust").to_owned();
+                    let path = read["path"].as_str().unwrap_or_default().to_owned();
+                    let source = read["source"].as_str().unwrap_or_default().to_owned();
+                    let id = read["id"].as_u64().and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
+                    self.source_editor = Some(source_editor::SourceEditor {
+                        project,
+                        track: TrackId(track as u32),
+                        device,
+                        id,
+                        name,
+                        path,
+                        metadata: read["metadata"].clone(),
+                        text: source.clone(),
+                        original: source,
+                        notice: None,
+                        error: None,
+                        reload: None,
+                        confirm_close: false,
+                    });
+                }
+                Err(e) => self.status = Status::Error(e.message().to_owned()),
+            }
+            return;
+        }
         if action.id == "ui.renameClip" {
             let mut target = action.params.clone();
             let name = target.get("name").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
@@ -3109,6 +3639,13 @@ impl App {
             suhina_plugins::trace!("action {} {}", action.id, action.params);
             if let Err(e) = self.projects.execute(action.id, &action.params) {
                 self.status = Status::Error(e.message().to_owned());
+            }
+            // A switch or close leaves the render's project in the background; stop it rather
+            // than let it finish into the new project's status or write after a close.
+            if self.rendering_ara.as_ref().is_some_and(|job| {
+                self.projects.active() != Some(job.project) || self.projects.get(job.project).is_none()
+            }) {
+                self.cancel_ara_render();
             }
             return;
         }
@@ -3170,10 +3707,10 @@ impl App {
             }
         }
         // The fields themselves, not `note_added_plugin`: `session` still borrows the projects.
+        let always = self.settings.plugin_editor_on_add;
+        let now = std::time::Instant::now();
         if let Ok(result) = &ran
-            && self.settings.plugin_editor_on_add
-            && let Some(added) =
-                plugin_host::pending_editor(active_project, action.id, params, result, std::time::Instant::now())
+            && let Some(added) = plugin_host::pending_editor(active_project, action.id, params, result, always, now)
         {
             self.pending_editors.push(added);
         }
@@ -3356,7 +3893,14 @@ impl App {
                 let changes_project = suhina_session::commands()
                     .iter()
                     .find(|c| c.id == action.id)
-                    .is_some_and(|c| matches!(c.kind, CommandKind::EDIT | CommandKind::HISTORY));
+                    .is_some_and(|c| matches!(c.kind, CommandKind::EDIT | CommandKind::HISTORY))
+                    || matches!(
+                        action.id,
+                        "pad.beginSampleReplace"
+                            | "pad.previewSample"
+                            | "pad.acceptSampleReplace"
+                            | "pad.cancelSampleReplace"
+                    );
                 // Arming changes no project, but the track headers show it.
                 if changes_project || action.id == "track.setArm" {
                     self.revision += 1;
@@ -3448,10 +3992,24 @@ impl App {
             self.arrangement.headers_left = headers_left(None);
         }
         self.ui_content(ui);
+        // The surface programs read this from `project.info`: the Arrangement keeps the
+        // transport's Play/Stop even while the pads show the sequencer.
+        // The row as it is drawn: Main and returns have heights of their own, which
+        // `lane_height` does not describe.
+        let vertical_zoom = self.selected_track().map(|track| self.arrangement.row_height(track)).unwrap_or(0.0);
+        if let Ok(session) = self.projects.session_mut(None) {
+            session.set_arrangement_shown(self.shown == View::Arrangement);
+            session.set_arrangement_zoom(self.arrangement.beat_width, vertical_zoom);
+        }
         crate::kit::widgets::hide_pointer_during_value_drag(ui.ctx());
+        crate::kit::widgets::note_text_edit_focus(ui.ctx());
     }
 
     fn ui_content(&mut self, ui: &mut Ui) {
+        if !self.settings.agents {
+            self.agent_remembered = None;
+            self.agent_remember = false;
+        }
         self.frame_ctx = Some(ui.ctx().clone());
         crate::detail::eq_curve::note_press(ui.ctx());
         crate::detail::detail_view::note_frame_start(ui.ctx());
@@ -3480,6 +4038,9 @@ impl App {
         // snapshot is taken, so a device a command set on the newly active project is neither
         // overwritten by the previous project's pick nor mistaken for this frame's click.
         self.follow_active(ui.ctx());
+        self.publish_sample_replacement(ui.ctx());
+        self.sync_pad_controller(ui.ctx(), false);
+        self.follow_midi_pads(ui.ctx());
         self.frame_trace.mark("follow project");
         // A selection a command from the CLI, MCP or a surface program made moves the window:
         // the track highlight and the device picked in the chain follow
@@ -3577,7 +4138,13 @@ impl App {
         self.arrangement.time_select_ctrl = self.settings.view.time_select_ctrl;
         self.arrangement.name_bar_moves = !self.settings.view.clip_halves;
         self.arrangement.grid_in_clips = self.settings.view.grid_in_clips;
+        self.arrangement.header_buttons = self.settings.view.track_buttons;
         let take_crossfade = f64::from(self.settings.view.take_crossfade_ms());
+        crate::detail::instrument_analysis::publish(
+            ui.ctx(),
+            self.projects.active(),
+            self.projects.session_mut(None).ok(),
+        );
         if let Ok(session) = self.projects.session_mut(None) {
             session.set_take_crossfade_ms(take_crossfade);
         }
@@ -3619,6 +4186,8 @@ impl App {
         }
         self.frame_trace.mark("input");
         self.poll_scan(ui.ctx());
+        self.poll_ara_render(ui.ctx());
+        self.poll_ara_cache(ui.ctx());
         self.frame_trace.mark("plug-in scan");
         self.poll_export(ui.ctx());
         self.frame_trace.mark("export");
@@ -3626,9 +4195,11 @@ impl App {
         self.frame_trace.mark("plug-ins");
         // A surface program's View buttons reach the window as commands; run their window
         // actions now (the commands only queue them). A dialog holds the window's actions, as
-        // it holds the menu's and the keys': the queued view actions are passed over.
-        let view_actions = self.projects.take_view_actions();
-        if !self.dialog_holds_actions() {
+        // it holds the menu's and the keys': the queued view actions wait for the next frame
+        // after it closes rather than being lost, so a program's request is not dropped. The
+        // Configure dialog holds them too.
+        if !self.dialog_holds_actions() && self.plugin_configure.is_none() {
+            let view_actions = self.projects.take_view_actions();
             let mut actions = Vec::new();
             for (id, _) in view_actions {
                 self.do_action(&id, &mut actions);
@@ -3643,6 +4214,7 @@ impl App {
         suhina_plugins::trace::timed("sample map analysis poll", || self.projects.poll_sound_map());
         self.frame_trace.mark("sample map analysis");
         let dropped = self.dropped_files(ui);
+        let manual = self.map_window.drag.is_none() && drops::manual_handoff(ui, self.browser.drag.as_deref());
         let device_keyboard = crate::detail::device_canvas::owns_keyboard(ui.ctx());
         if !self.color_window_owns_keyboard(ui.ctx()) && !device_keyboard {
             keys_for_shortcuts(ui.ctx());
@@ -3650,10 +4222,11 @@ impl App {
         if !device_keyboard {
             self.launch_keys(ui, &mut actions);
         }
+        self.launch_notes(ui.ctx());
         // A menu bar item chosen while a dialog asks something is passed over, as its key is.
         let queued = std::mem::take(&mut self.queued);
         let menu_items = std::mem::take(&mut self.queued_menu_items);
-        if !self.dialog_holds_actions() {
+        if !self.dialog_holds_actions() && self.plugin_configure.is_none() {
             for id in queued {
                 self.do_action(&id, &mut actions);
             }
@@ -3708,12 +4281,14 @@ impl App {
         // and their share is added: the number is what Suhina and its hosts use together.
         if self.next_ram.is_none_or(|at| ui.ctx().time() >= at) {
             let own = memory_stats::memory_stats().map(|s| s.physical_mem as u64);
-            let mut hosts: Option<u64> = None;
-            for bytes in suhina_plugins::host_memory() {
-                hosts = Some(hosts.unwrap_or(0).saturating_add(bytes));
-            }
-            self.ram = own.map_or(hosts, |own| Some(own.saturating_add(hosts.unwrap_or(0)))).or(hosts);
+            let hosts = suhina_plugins::host_processes();
+            let theirs =
+                (!hosts.is_empty()).then(|| hosts.iter().fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes)));
+            self.ram = own.map_or(theirs, |own| Some(own.saturating_add(theirs.unwrap_or(0))));
             self.next_ram = Some(ui.ctx().time() + 1.0);
+            if suhina_plugins::trace::on() {
+                self.trace_memory(ui.ctx(), own, &hosts);
+            }
             self.trace_audio();
         }
         let ram = self.ram;
@@ -3882,6 +4457,7 @@ impl App {
             (false, false) => Some((dropped, true)),
             (false, true) => Some((self.hovered_files(ui), false)).filter(|(items, _)| !items.is_empty()),
         };
+        let over_editor;
         // No files from the system over the window: the next drag starts with the keys as they are.
         if system.is_none() {
             self.system_separate = None;
@@ -3920,13 +4496,36 @@ impl App {
                 });
             }
             self.frame_trace.mark("browser");
+            // Include a drag begun this frame. Suppress lane probes as well as dispatch.
+            over_editor = (self.browser.drag.is_some() || system.is_some())
+                && self.window.is_some()
+                && if self.browser.drag.is_some() {
+                    drops::browser_over_editor(
+                        ui,
+                        self.map_window.drag,
+                        suhina_plugins::over_plugin_editor,
+                        suhina_plugins::plugin_editor_at,
+                    )
+                } else {
+                    drops::system_over_editor(
+                        ui,
+                        system.as_ref().is_some_and(|(_, dropped)| *dropped),
+                        suhina_plugins::over_plugin_editor,
+                        suhina_plugins::plugin_editor_at,
+                    )
+                };
             self.detail_drop = None;
             self.sample_drops.clear();
+            self.pad_drops.clear();
             ui.ctx().data_mut(|d| {
                 d.insert_temp(
                     crate::detail::device_canvas::sample_targets_id(),
                     Vec::<crate::detail::device_canvas::SampleTarget>::new(),
-                )
+                );
+                d.insert_temp(
+                    crate::detail::device_canvas::pad_targets_id(),
+                    Vec::<crate::detail::device_canvas::PadTarget>::new(),
+                );
             });
             // A double-click on a clip opens its editor, the detail area with it when it was
             // hidden; a click only selects, so a hidden piano roll or ARA editor stays hidden
@@ -3953,6 +4552,19 @@ impl App {
             // devices staying in view while clips are picked, and the clip editor showing the clip
             // clicked when it was the editor that showed. A double-click opens the editor.
             self.expanded_panel = None;
+            // The Configure dialog lives with the detail area and its project: a hidden detail
+            // area or another project closes it, and the detail area sets this again below when
+            // the dialog is open.
+            let active_project = self.projects.active();
+            if self.plugin_configure_project.is_some_and(|project| Some(project) != active_project) {
+                detail_view::close_configure(ui.ctx());
+                self.plugin_configure_project = None;
+            }
+            self.plugin_configure = None;
+            if !self.detail_open {
+                detail_view::close_configure(ui.ctx());
+                self.plugin_configure_project = None;
+            }
             // The EQ panel's analyser reads the meter monitor's spectrum rings; the monitor's
             // arc goes to the panels through the frame's temp data, published here, before
             // any panel renders (docs/spec/eq.md › The panel › The analyser). A session
@@ -3960,11 +4572,17 @@ impl App {
             // panel of the next session must not read the previous session's spectrum as its
             // own.
             let monitor = self.session().and_then(|s| s.player()).map(|p| p.meter_monitor_arc());
+            if let Some(monitor) = &monitor {
+                // A row last watched in frame f is released at f + 2, after two frames without it.
+                monitor.scope().expire(ui.ctx().cumulative_frame_nr().saturating_sub(1));
+            }
             ui.ctx().data_mut(|d| match monitor {
                 Some(monitor) => {
+                    d.insert_temp(egui::Id::unique("lfo-scope-monitor"), std::sync::Arc::clone(&monitor));
                     d.insert_temp(egui::Id::unique("eq-spectrum"), monitor);
                 }
                 None => {
+                    d.remove::<std::sync::Arc<suhina_engine::MeterMonitor>>(egui::Id::unique("lfo-scope-monitor"));
                     d.remove::<std::sync::Arc<suhina_engine::MeterMonitor>>(egui::Id::unique("eq-spectrum"));
                 }
             });
@@ -3974,7 +4592,8 @@ impl App {
             crate::detail::eq_curve::publish_externals(ui.ctx(), self.session().map(|s| s.project()), externals_key);
             let detail_rect = layout.rect(Region::Detail);
             // The audio editor's reset dialog holds the actions only while it is drawn; the
-            // detail area says so again as it draws it.
+            // detail area says so again as it draws it. Escape from the previous frame's dialog
+            // is handled before shortcuts; reset the flag before the detail area draws.
             self.audio_reset_shown = false;
             let inner = match detail_rect.filter(|_| grid.is_some()) {
                 Some(detail) if self.detail_open => {
@@ -3982,6 +4601,7 @@ impl App {
                     over_view(ui, "panel-detail", detail, main, |ui| self.detail_area(ui, &mut actions, geometry))
                 }
                 closed => {
+                    self.end_other_ara_preview(None);
                     self.place_editors(&[]);
                     // A hidden piano roll does not keep the keyboard, nor the view to one track, and
                     // a note its audition sounds goes off.
@@ -4014,7 +4634,11 @@ impl App {
             self.begin_clip_carry(ui.ctx());
             // A drag from the browser, or files from the system: the views say what is under the
             // pointer.
-            let dragged = self.browser.drag.clone().or_else(|| system.as_ref().map(|(items, _)| items.clone()));
+            let dragged = if over_editor {
+                None
+            } else {
+                self.browser.drag.clone().or_else(|| system.as_ref().map(|(items, _)| items.clone()))
+            };
             let dropped = dragged.as_deref().map(|items| self.carried_files(items)).unwrap_or_default();
             // The tracks a drop turns to its first file's kind, for the files to be drawn there.
             let empty_tracks = if dropped.is_empty() {
@@ -4152,30 +4776,24 @@ impl App {
                         self.session_view_done();
                     }
                     (Some(_), View::Arrangement) => {
-                        // The tracks whose plug-in edits clips: their audio clips' menus open
-                        // the clip in it.
-                        // An audio clip on another track opens in the installed one, which is
-                        // added to its track first.
-                        self.arrangement.ara_default =
-                            self.session().and_then(Session::ara_plugin).map(|(name, _)| name);
-                        self.arrangement.ara_tracks = self.session().map_or_else(Vec::new, |s| {
-                            s.ara_tracks()
-                                .into_iter()
-                                .filter_map(|(track, device)| {
-                                    let project = s.project();
-                                    let channel = project.track(track)?.channel?;
-                                    let name = project
-                                        .channels
-                                        .iter()
-                                        .find(|c| c.id == channel)?
-                                        .devices
-                                        .get(device)?
-                                        .name
-                                        .clone();
-                                    Some((track, name))
-                                })
-                                .collect()
-                        });
+                        // The installed plug-ins that edit clips: an audio clip's menu offers
+                        // to open it in each (ADR 0033 › Amendment: several ARA plug-ins on a
+                        // track). Kept until the catalog or project changes.
+                        let ara_menu_key = self.session().map(|s| (s.ara_plugins_revision(), s.change_count()));
+                        if self.arrangement.ara_menu_key != ara_menu_key {
+                            self.arrangement.ara_plugins = self.session().map_or_else(Vec::new, Session::ara_plugins);
+                            self.arrangement.ara_in_use.clear();
+                            if let Some(session) = self.projects.active().and_then(|id| self.projects.get(id)) {
+                                for track in &session.project().tracks {
+                                    for device in session.project().clip_hosts(track.id) {
+                                        if let Some(spec) = session.device_spec(track.id, device) {
+                                            self.arrangement.ara_in_use.push((track.id, spec));
+                                        }
+                                    }
+                                }
+                            }
+                            self.arrangement.ara_menu_key = ara_menu_key;
+                        }
                         // What the plug-ins on tracks with open lanes listed, for the lanes'
                         // parameter chooser (#1205); read before the session is borrowed.
                         let plugin_lists = self.plugin_lists_for_lanes();
@@ -4257,6 +4875,31 @@ impl App {
                             self.frame_trace.mark("lane values");
                             for lane in &mut timeline.lanes {
                                 lane.frozen = session.freeze_state(lane.track);
+                            }
+                            let plugin_revision = session.ara_plugins_revision();
+                            if rebuilt || timeline.ara_specs_revision != Some(plugin_revision) {
+                                let clips: std::collections::HashMap<_, _> = session
+                                    .project()
+                                    .arrangement
+                                    .lanes
+                                    .iter()
+                                    .flat_map(|lane| &lane.clips)
+                                    .map(|clip| (clip.id, clip))
+                                    .collect();
+                                for lane in &mut timeline.lanes {
+                                    let track = lane.track;
+                                    for clip in &mut lane.clips {
+                                        clip.ara_spec = clips.get(&clip.id).and_then(|c| {
+                                            let at = crate::arrangement::timeline::ara_host_index(
+                                                session.project(),
+                                                track,
+                                                c,
+                                            )?;
+                                            session.device_spec(track, at)
+                                        });
+                                    }
+                                }
+                                timeline.ara_specs_revision = Some(plugin_revision);
                             }
                             timeline.recording_spans = session.arrangement_recording_spans();
                             timeline.midi_ports = self.projects.midi_ports().to_vec();
@@ -4372,17 +5015,30 @@ impl App {
             }
             // A device's expanded panel, over the views (and the large sample map); not while a
             // dialog is open, which it would cover.
+            let escape_blocked = self.escape_modal_open(ui.ctx());
             if let Some((track, device)) = self.expanded_panel.take()
                 && !self.settings_open
                 && !self.dialog_holds_actions()
             {
+                // It floats over the whole workspace: the browser and the detail area too.
+                let workspace = [Region::Browser, Region::Detail]
+                    .into_iter()
+                    .filter_map(|r| layout.rect(r))
+                    .fold(main, |all, r| all.union(r));
                 // A press on it picks its device as a press on its panel in the chain does: the
                 // edit keys and the mute key then act on the device, not on the clip shown.
-                if detail_view::show_expanded(ui, inner, track, &device, &mut actions) {
+                if detail_view::show_expanded(ui, inner, workspace, track, &device, &mut actions, escape_blocked) {
                     let picks = self.device_picks();
                     let modifiers = ui.input(|i| i.modifiers.command || i.modifiers.shift);
                     self.press_device(track, device.at.clone(), &picks, modifiers);
                 }
+            }
+            // A plug-in device's Configure dialog, over the views as its expanded panel would be.
+            if let Some((track, device)) = self.plugin_configure.as_ref()
+                && !self.settings_open
+                && !self.dialog_holds_actions()
+            {
+                plugin_configure_dialog::show(ui, inner, *track, device, &mut actions);
             }
             // Collect after the expanded canvas too: its waveform is a first-class drop target.
             self.sample_drops = ui
@@ -4393,15 +5049,24 @@ impl App {
                     )
                 })
                 .unwrap_or_default();
+            self.pad_drops = ui
+                .ctx()
+                .data(|d| {
+                    d.get_temp::<Vec<crate::detail::device_canvas::PadTarget>>(
+                        crate::detail::device_canvas::pad_targets_id(),
+                    )
+                })
+                .unwrap_or_default();
             drop_overlay(ui, view_area);
         }
-        self.browser_drag(ui);
+        self.browser_drag(ui, over_editor, manual);
         self.tag_drag(ui);
         self.device_drag(ui);
         if let Some((items, dropped)) = system {
-            self.system_drag(ui, items, dropped);
+            self.system_drag(ui, items, dropped, over_editor);
         }
         self.frame_trace.mark("views");
+        self.sync_pad_controller(ui.ctx(), true);
         self.carry_clip(ui);
         suhina_plugins::trace::timed("drop poll", || self.poll_drop(ui.ctx()));
         self.frame_trace.mark("drags");
@@ -4552,6 +5217,9 @@ impl App {
         // A click that selected a track or picked a device sets the same selection the CLI, MCP
         // and surface programs read (docs/spec/selection.md › The window follows).
         self.publish_session_selection(selection_before);
+        // The detail area's state reaches controllers from every frame, also when the large
+        // sample map or a too-short view skips the views that ask about devices.
+        self.publish_view_state();
         self.end_gesture_on_release(ui.ctx());
         self.frame_trace.mark("commands");
         self.frame_trace.note(|| format!("{ran} commands"));
@@ -4617,12 +5285,64 @@ impl App {
             // The ARA editor's ×: hides the editor as the piano roll's × does (View › Hide
             // editor); the plug-in keeps the clip and its edits.
             "view.editor" => self.hide_editor(),
-            // A clip's menu opens it in its track's plug-in that edits clips.
+            // The + after a chain's last device opens quick add for that track, listing only
+            // what adds a device (instruments, effects and presets).
+            "view.quickAdd" => {
+                let track = number("track").map(TrackId);
+                let devices_only = action.params["devices"].as_bool().unwrap_or(false);
+                self.open_quick_add_for(track, devices_only);
+            }
+            // A clip's menu opens it in its plug-in that edits clips, or in the one picked from
+            // its ARA submenu (`plugin`).
+            "view.araSize" => {
+                self.detail_height = if action.params["large"] == true { 820.0 } else { 400.0 };
+                self.detail_max = false;
+            }
+            "view.araStage" | "view.araRender" | "view.araListen" => {
+                if let (Some(track), Some(clip), Some(device)) =
+                    (number("track").map(TrackId), number("clip").map(ClipId), number("device").map(|v| v as usize))
+                {
+                    if action.id == "view.araListen" {
+                        let target = (track, clip, device);
+                        if let Ok(session) = self.projects.session_mut(None) {
+                            let listen = session.ara_preview() != Some(target);
+                            match session.listen_ara(listen.then_some(target)) {
+                                Ok(()) => self.status = Status::Hint(if listen {
+                                    "Listening to this stage live. Later stages are bypassed until you end preview or render."
+                                } else { "Playing the full chain" }.into()),
+                                Err(e) => self.status = Status::Error(e.message().to_owned()),
+                            }
+                        }
+                    } else if action.id == "view.araRender" {
+                        self.start_ara_render(track, clip, Some(device), "");
+                    } else {
+                        self.focus_ara_stage(track, clip, device);
+                    }
+                }
+            }
             "view.araEditor" => {
+                self.ara_stage = None;
                 if let (Some(track), Some(clip)) = (number("track"), number("clip")) {
                     self.arrangement.select_clip(TrackId(track), ClipId(clip));
                 }
-                self.open_ara_editor();
+                match action.params.get("plugin").and_then(Value::as_str) {
+                    Some(spec) if action.params.get("render") == Some(&Value::Bool(true)) => {
+                        if let (Some(track), Some(clip)) = (number("track"), number("clip")) {
+                            let (t, c) = (TrackId(track), ClipId(clip));
+                            if self
+                                .session()
+                                .and_then(|s| s.project().clip(c))
+                                .is_some_and(|clip| clip.ara.is_none() && !clip.audio.ara_stages.is_empty())
+                            {
+                                self.add_ara_plugin(Some(spec));
+                            } else {
+                                self.start_ara_render(t, c, None, spec);
+                            }
+                        }
+                    }
+                    Some(spec) => self.open_ara_in(spec),
+                    None => self.open_ara_editor(),
+                }
             }
             _ => return false,
         }
@@ -4989,6 +5709,8 @@ enum CopiedLast {
     Other,
 }
 
+#[cfg(test)]
+mod instrument_analysis_tests;
 #[cfg(test)]
 #[path = "app/instrument_editor_tests.rs"]
 mod instrument_editor_tests;

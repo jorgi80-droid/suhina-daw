@@ -15,6 +15,20 @@ fn native_panel_only_targets_the_shown_active_asio_device() {
 use super::*;
 
 #[test]
+fn switch_thumb_matches_the_track_throughout_the_animation() {
+    let track = Rect::from_min_size(Pos2::new(20., 40.), Vec2::new(SWITCH_WIDTH, SEGMENT));
+    for lit in [0., 0.5, 1.] {
+        let (thumb, radius) = switch_thumb(track, 9., lit);
+        assert_eq!(thumb.size(), Vec2::splat(SEGMENT - 4.));
+        assert_eq!(radius, thumb.height() / 2.);
+        assert_eq!(thumb.center().y, track.center().y);
+        assert_eq!(thumb.center().x, track.left() + SEGMENT / 2. + lit * (SWITCH_WIDTH - SEGMENT));
+        assert_eq!(switch_thumb(track, 0., lit), (thumb, 0.));
+        assert_eq!(switch_thumb(track, 5., lit), (thumb, 3.));
+    }
+}
+
+#[test]
 fn driver_memory_survives_restart_and_applies_only_an_available_pair() {
     use suhina_session::audio::{DeviceInfo, HostInfo};
     let about = About {
@@ -285,4 +299,40 @@ fn option_buttons_that_run_past_the_row_become_a_drop_down() {
     assert!(buttons_fit(5, inside, row));
     assert!(!buttons_fit(5, past, row), "five long names past the edge");
     assert!(!buttons_fit(6, inside, row), "more than five choices");
+}
+
+#[test]
+fn an_audio_unit_folder_shows_its_format_in_the_scan_locations() {
+    use suhina_plugins::scan::FolderFormat;
+    let ctx = egui::Context::default();
+    motion::set_enabled(&ctx, false);
+    let mut plugins = PluginsView {
+        folders: vec![FolderRow {
+            path: "/Library/Audio/Plug-Ins/Components".into(),
+            format: FolderFormat::Au.name().into(),
+            enabled: true,
+            standard: true,
+        }],
+        ..PluginsView::default()
+    };
+    let page = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+    let mut y = page.top();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        let painter = ui.painter().clone();
+        assert!(plugin_folders(ui, &painter, page, &mut y, page.bottom(), &mut plugins).is_none());
+    });
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    output.textures_delta.clear();
+    assert!(texts.iter().any(|text| text == "AU"), "the Audio Unit format is drawn: {texts:?}");
+    assert!(
+        texts.iter().any(|text| text.contains("Library/Audio/Plug-Ins/Components")),
+        "the Component folder is drawn: {texts:?}"
+    );
 }

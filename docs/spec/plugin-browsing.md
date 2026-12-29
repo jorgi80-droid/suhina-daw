@@ -1,9 +1,9 @@
 ---
-description: How the browser shows installed plug-ins: the Plug-ins category lists the instruments or the effects by name and format, the other categories keep them under their vendors; and how each format's own categories map to Suhina's groups
-read_when: plug-in views, browser plug-ins, instruments, effects, vendor, sorting, columns, name column, narrow browser, VST3 sub-categories, CLAP features, favourites, tags
+description: How the browser shows installed plug-ins: the Plug-ins category lists the instruments or the effects by name and format, the other categories keep them under their vendors; and how each format's own categories, Audio Units included, map to Suhina's groups
+read_when: plug-in views, browser plug-ins, instruments, effects, vendor, sorting, columns, name column, narrow browser, VST3 sub-categories, CLAP features, Audio Units, AU, favourites, tags
 type: spec
 status: current
-last_verified: 2026-11-23
+last_verified: 2026-12-29
 covers:
   - crates/ui/src/browser.rs
   - crates/ui/src/browser/browser_view.rs
@@ -26,8 +26,8 @@ When the category is **Plug-ins** (and no place, search or tag narrows it), a sw
 results chooses **Instruments** (the default) or **Effects**, and the results are one list of
 those plug-ins, no headings: Suhina's own built-in instruments and effects are not in it (they
 are under the **Instruments** and **Effects** categories). The list has two columns, **Name**
-and **Format** (`vst3`, `clap`, and `vst2` where the host's `vst2` feature is on). The vendor,
-version, file and the rest are the plug-in manager's ([plug-in manager](plugin-manager.md)).
+and **Format** (`vst3`, `clap`, `au`, and `vst2` where the host's `vst2` feature is on). The
+vendor, version, file and the rest are the plug-in manager's ([plug-in manager](plugin-manager.md)).
 
 Each column heading is a button: clicking it sorts by that column, clicking again reverses; the
 name sorts in natural order, the format by its text, the name breaking ties. The choice of
@@ -40,6 +40,11 @@ rest. When the browser is narrowed, from either edge and whichever side of the w
 the name keeps at least 96 points: a column that would leave it less drops, the rightmost first,
 before the name is cut. Rows say nothing else at their right end (no "plug-in" note), so a
 column never shares its place with other text.
+
+When a product has separate mono and stereo builds with the same name, the list, tree and
+search results show both `<name> (Stereo)` and `<name> (Mono)`. Either word finds its build.
+The stereo build comes first in ascending name order. A lone build and a plug-in that supports
+several widths keep their reported names ([plug-in hosting](plugin-hosting.md) › Scanning).
 
 Rows behave the same in the list and in the tree: select, drag onto a track (one row, or
 several with the modifiers), pin, tag, right-click menu.
@@ -77,8 +82,10 @@ group — the first of these that matches, in the order here; none matches, **Ot
 VST3 sub-categories are the scan's `features` (the words between the `|` of
 `moduleinfo.json`'s *Sub Categories*, or of `PClassInfo2`); CLAP's are its features as the scan
 read them. A VST3 word matches as a whole word, case-insensitively (`Fx|Reverb` gives the
-Reverb group; `Fx|Dynamics|Compressor` gives Dynamics). The names shown are Suhina's own words;
-a format's category is used only to pick the group.
+Reverb group; `Fx|Dynamics|Compressor` gives Dynamics). An Audio Unit's scan gives only its
+type word (`audio-effect` or `instrument`), so it groups under **Other** until its scan reads
+more. The names shown are Suhina's own words; a format's category is used only to pick the
+group.
 
 ## Where the choice is kept
 

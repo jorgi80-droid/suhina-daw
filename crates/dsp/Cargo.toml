@@ -6,10 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ebur128 = "0.1.11" # MIT
 # The uniform partitioned FFT convolution (a port of HiFi-LoFi FFTConvolver).
 fft-convolver = "0.4"  # MIT
 # The spectral dynamics' short-time transform.
 rustfft = "6.4"  # MIT OR Apache-2.0, pure Rust
+
+[dev-dependencies]
+suhina-test-support.workspace = true
 
 [lints]
 workspace = true
